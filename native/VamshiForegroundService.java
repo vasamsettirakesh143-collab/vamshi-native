@@ -22,19 +22,25 @@ import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import android.speech.tts.Voice;
 
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
 import java.net.URL;
+import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
 import java.text.DateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -47,11 +53,10 @@ public class VamshiForegroundService extends Service implements RecognitionListe
 
     private static final String CHANNEL_ID = "vamshi_service_channel";
     private static final int NOTIFICATION_ID = 1001;
+    private static final int HTTP_TIMEOUT_MS = 45000;
 
-    private static final String BACKEND_URL =
-            "https://vamshi-backend-y6ja.onrender.com/chat";
-    private static final String ACTION_URL =
-            "https://vamshi-backend-y6ja.onrender.com/action";
+    private static final String ASSIST_URL =
+            "https://vamshi-backend-y6ja.onrender.com/assist";
 
     private SpeechRecognizer speechRecognizer;
     private TextToSpeech textToSpeech;
@@ -60,9 +65,18 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     private PowerManager.WakeLock wakeLock;
 
     private boolean listeningEnabled = false;
+    private boolean micPausedByUi = false;
+    private boolean ttsReady = false;
+    private boolean isSpeaking = false;
+    private boolean restartAfterSpeech = false;
+    private String activeUtteranceId = "";
+    private String pendingSpeech = null;
+
     private boolean awaitingFollowUp = false;
     private boolean awaitingCallName = false;
     private boolean awaitingWhatsAppName = false;
+
+    private final Runnable startListeningRunnable = this::startListening;
 
     @Override
     public void onCreate() {
@@ -71,22 +85,21 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         handler = new Handler(Looper.getMainLooper());
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
 
-        // Partial wake lock: keeps the CPU running so the
-        // listener is not frozen when the screen is off.
+        // Partial wake lock keeps the CPU running when the screen is off.
         PowerManager powerManager =
                 (PowerManager) getSystemService(Context.POWER_SERVICE);
-
         if (powerManager != null) {
             wakeLock = powerManager.newWakeLock(
                     PowerManager.PARTIAL_WAKE_LOCK,
                     "VamshiAI:ForegroundWakeLock");
             wakeLock.acquire();
         }
+
+        initTextToSpeech();
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-
         boolean hasMic = ContextCompat.checkSelfPermission(
                 this, Manifest.permission.RECORD_AUDIO)
                 == PackageManager.PERMISSION_GRANTED;
@@ -102,85 +115,66 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             startForeground(NOTIFICATION_ID, notification);
         }
 
+        // Ensure TTS is always initialized, even if woken up directly by an action intent.
+        if (textToSpeech == null) {
+            initTextToSpeech();
+        }
+
+        // Handle pause/resume requests from MainActivity's in-app mic button.
+        if (intent != null && intent.hasExtra("control")) {
+            String control = intent.getStringExtra("control");
+            if ("pause_mic".equals(control)) {
+                micPausedByUi = true;
+                handler.removeCallbacks(startListeningRunnable);
+                cancelRecognizerSafely();
+                return START_STICKY;
+            } else if ("resume_mic".equals(control)) {
+                micPausedByUi = false;
+                if (hasMic && !listeningEnabled) {
+                    listeningEnabled = true;
+                    initSpeechRecognizer();
+                } else if (listeningEnabled && !isSpeaking) {
+                    restartListeningSoon();
+                }
+                return START_STICKY;
+            }
+        }
+
         // Handle AI actions forwarded from MainActivity chat.
         if (intent != null && intent.hasExtra("ai_type")) {
-
             String type = intent.getStringExtra("ai_type");
-
             if (type != null && !type.isEmpty()) {
-
-                String contact = intent.getStringExtra("ai_contact");
-                String msg = intent.getStringExtra("ai_message");
-                String appName = intent.getStringExtra("ai_app");
-                String destination = intent.getStringExtra("ai_destination");
-
-                if (contact == null) {
-                    contact = "";
-                }
-                if (msg == null) {
-                    msg = "";
-                }
-                if (appName == null) {
-                    appName = "";
-                }
-                if (destination == null) {
-                    destination = "";
-                }
-
-                switch (type) {
-
-                    case "whatsapp":
-                        if (msg.isEmpty()) {
-                            openWhatsAppChat(contact);
-                        } else {
-                            sendWhatsAppToContact(contact, msg);
-                        }
-                        break;
-
-                    case "call":
-                        handleCallCommand(contact);
-                        break;
-
-                    case "open_app":
-                        openAnyApp(appName);
-                        break;
-
-                    case "navigate":
-                        navigateWithMaps(destination);
-                        break;
-
-                    default:
-                        speak("Sorry, I could not perform that action.");
-                        break;
-                }
+                String contact = safeExtra(intent, "ai_contact");
+                String msg = safeExtra(intent, "ai_message");
+                String appName = safeExtra(intent, "ai_app");
+                String destination = safeExtra(intent, "ai_destination");
+                executeAction(type, contact, msg, appName, destination);
             }
-
             return START_STICKY;
         }
 
         if (hasMic && !listeningEnabled) {
             listeningEnabled = true;
-            initTextToSpeech();
             initSpeechRecognizer();
         }
 
         return START_STICKY;
     }
 
+    private String safeExtra(Intent intent, String key) {
+        String val = intent.getStringExtra(key);
+        return val != null ? val : "";
+    }
+
     private void createNotificationChannel() {
-
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-
             NotificationChannel channel = new NotificationChannel(
                     CHANNEL_ID,
                     "Vamshi AI",
                     NotificationManager.IMPORTANCE_LOW);
-
             channel.setDescription("Keeps Vamshi listening in the background");
 
-            NotificationManager manager =
-                    getSystemService(NotificationManager.class);
-
+            NotificationManager manager = getSystemService(NotificationManager.class);
             if (manager != null) {
                 manager.createNotificationChannel(channel);
             }
@@ -188,9 +182,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     }
 
     private Notification buildNotification() {
-
         Intent openAppIntent = new Intent(this, MainActivity.class);
-
         PendingIntent pendingIntent = PendingIntent.getActivity(
                 this, 0, openAppIntent, PendingIntent.FLAG_IMMUTABLE);
 
@@ -204,34 +196,25 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     }
 
     /*
-     * TextToSpeech with a MALE voice.
-     *
-     * Priority order:
-     *   1. Indian English male   (en-in-x-ene-...)
-     *   2. US English male       (en-us-x-iom / iog / its / iob / irr)
-     *   3. Any English voice whose name/data doesn't look female
-     *   4. Fallback: default US voice with lowered pitch (0.85)
+     * TextToSpeech with a MALE voice:
+     * 1. Indian English male (en-in-x-ene-...)
+     * 2. US English male (en-us-x-iom / iog / its / iob / irr)
+     * 3. Any English voice not obviously female
+     * 4. Fallback: default US voice with lowered pitch (0.85)
      */
     private void initTextToSpeech() {
-
+        ttsReady = false;
         textToSpeech = new TextToSpeech(this, status -> {
-
             if (status != TextToSpeech.SUCCESS || textToSpeech == null) {
                 return;
             }
 
             textToSpeech.setLanguage(Locale.US);
-
             boolean maleVoiceSet = false;
 
             try {
-
                 Set<Voice> voices = textToSpeech.getVoices();
-
                 if (voices != null) {
-
-                    // 1. Known Google MALE voice name patterns,
-                    //    Indian English first.
                     String[] malePatterns = {
                             "en-in-x-ene",
                             "en-us-x-iom",
@@ -243,42 +226,27 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                     };
 
                     for (String pattern : malePatterns) {
-
                         for (Voice voice : voices) {
-
                             String name = voice.getName().toLowerCase(Locale.US);
-
-                            if (name.contains(pattern)
-                                    && name.startsWith("en")) {
-
+                            if (name.contains(pattern) && name.startsWith("en")) {
                                 textToSpeech.setVoice(voice);
                                 maleVoiceSet = true;
                                 break;
                             }
                         }
-
-                        if (maleVoiceSet) {
-                            break;
-                        }
+                        if (maleVoiceSet) break;
                     }
 
-                    // 2. Fallback: any English voice that is NOT
-                    //    obviously female.
                     if (!maleVoiceSet) {
-
                         for (Voice voice : voices) {
-
                             String name = voice.getName().toLowerCase(Locale.US);
-
-                            boolean isFemaleName =
-                                    name.contains("female")
-                                            || name.contains("woman")
-                                            || name.contains("kal")
-                                            || name.contains("heather")
-                                            || name.contains("susan");
+                            boolean isFemaleName = name.contains("female")
+                                    || name.contains("woman")
+                                    || name.contains("kal")
+                                    || name.contains("heather")
+                                    || name.contains("susan");
 
                             if (name.startsWith("en") && !isFemaleName) {
-
                                 textToSpeech.setVoice(voice);
                                 maleVoiceSet = true;
                                 break;
@@ -286,82 +254,144 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                         }
                     }
                 }
+            } catch (Exception ignored) {}
 
-            } catch (Exception ignored) {
-            }
-
-            // 3. Last resort: lower the pitch so even a default
-            //    female voice sounds more masculine.
-            if (!maleVoiceSet) {
-                textToSpeech.setPitch(0.85f);
-            } else {
-                textToSpeech.setPitch(1.0f);
-            }
-
+            textToSpeech.setPitch(maleVoiceSet ? 1.0f : 0.85f);
             textToSpeech.setSpeechRate(1.0f);
+
+            textToSpeech.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                @Override
+                public void onStart(String utteranceId) {
+                    handler.post(() -> {
+                        if (activeUtteranceId.equals(utteranceId)) {
+                            isSpeaking = true;
+                        }
+                    });
+                }
+
+                @Override
+                public void onDone(String utteranceId) {
+                    handler.post(() -> onSpeechFinished(utteranceId));
+                }
+
+                @Override
+                @SuppressWarnings("deprecation")
+                public void onError(String utteranceId) {
+                    handler.post(() -> onSpeechFinished(utteranceId));
+                }
+
+                @Override
+                public void onError(String utteranceId, int errorCode) {
+                    handler.post(() -> onSpeechFinished(utteranceId));
+                }
+            });
+
+            ttsReady = true;
+
+            if (pendingSpeech != null) {
+                String toSpeak = pendingSpeech;
+                pendingSpeech = null;
+                speak(toSpeak, listeningEnabled);
+            }
         });
     }
 
-    private void initSpeechRecognizer() {
+    private void onSpeechFinished(String utteranceId) {
+        if (!activeUtteranceId.equals(utteranceId)) {
+            return;
+        }
+        isSpeaking = false;
+        if (restartAfterSpeech) {
+            restartAfterSpeech = false;
+            restartListeningSoon();
+        }
+    }
 
+    private void initSpeechRecognizer() {
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             return;
         }
-
+        if (speechRecognizer != null) {
+            try {
+                speechRecognizer.destroy();
+            } catch (Exception ignored) {}
+        }
         speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
         speechRecognizer.setRecognitionListener(this);
         startListening();
     }
 
+    private void cancelRecognizerSafely() {
+        if (speechRecognizer != null) {
+            try {
+                speechRecognizer.cancel();
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private boolean isMediaOrCallActive() {
+        if (audioManager == null) return false;
+
+        // Keep Instagram/YouTube/music videos from pausing while playing.
+        if (audioManager.isMusicActive()) {
+            return true;
+        }
+
+        int mode = audioManager.getMode();
+        return mode == AudioManager.MODE_IN_CALL
+                || mode == AudioManager.MODE_IN_COMMUNICATION;
+    }
+
     private void startListening() {
-
-        if (speechRecognizer == null) {
+        if (speechRecognizer == null || !listeningEnabled || micPausedByUi || isSpeaking) {
             return;
         }
 
-        if (audioManager != null && audioManager.isMusicActive()) {
-            handler.postDelayed(this::startListening, 2000);
+        if (isMediaOrCallActive()) {
+            scheduleListening(2000);
             return;
         }
 
-        Intent recognizerIntent =
-                new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        try {
+            Intent recognizerIntent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            recognizerIntent.putExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            recognizerIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US");
+            recognizerIntent.putExtra(
+                    RecognizerIntent.EXTRA_CALLING_PACKAGE,
+                    getPackageName());
+            recognizerIntent.putExtra(
+                    "android.speech.extra.SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS",
+                    2500);
+            recognizerIntent.putExtra(
+                    "android.speech.extra.SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS",
+                    2000);
+            recognizerIntent.putExtra(
+                    "android.speech.extra.SPEECH_INPUT_MINIMUM_LENGTH_MILLIS",
+                    3000);
 
-        recognizerIntent.putExtra(
-                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            speechRecognizer.startListening(recognizerIntent);
+        } catch (Exception ignored) {
+            scheduleListening(1500);
+        }
+    }
 
-        recognizerIntent.putExtra(
-                RecognizerIntent.EXTRA_LANGUAGE, Locale.US);
-
-        recognizerIntent.putExtra(
-                RecognizerIntent.EXTRA_CALLING_PACKAGE,
-                getPackageName());
-
-        recognizerIntent.putExtra(
-                "android.speech.extra.SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS",
-                2500);
-
-        recognizerIntent.putExtra(
-                "android.speech.extra.SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS",
-                2000);
-
-        recognizerIntent.putExtra(
-                "android.speech.extra.SPEECH_INPUT_MINIMUM_LENGTH_MILLIS",
-                3000);
-
-        speechRecognizer.startListening(recognizerIntent);
+    private void scheduleListening(long delayMillis) {
+        if (!listeningEnabled || micPausedByUi) return;
+        handler.removeCallbacks(startListeningRunnable);
+        handler.postDelayed(startListeningRunnable, delayMillis);
     }
 
     private void restartListeningSoon() {
-        handler.postDelayed(this::startListening, 500);
+        scheduleListening(500);
     }
 
     @Override
     public void onResults(Bundle results) {
-
-        ArrayList<String> matches = results.getStringArrayList(
-                SpeechRecognizer.RESULTS_RECOGNITION);
+        ArrayList<String> matches = results != null
+                ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                : null;
 
         if (matches == null || matches.isEmpty()) {
             restartListeningSoon();
@@ -389,12 +419,10 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         }
 
         if (heard.contains("vamshi")) {
-
             String command = heard
                     .replace("hey vamshi", "")
                     .replace("vamshi", "")
                     .trim();
-
             handleCommand(command);
             return;
         }
@@ -403,35 +431,27 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     }
 
     private void searchYouTube(String query) {
-
         if (!VamshiAccessibilityService.isRunning()) {
             speak("Please enable the Vamshi accessibility service first.");
-            restartListeningSoon();
             return;
         }
 
         boolean started = VamshiAccessibilityService.searchYouTube(query);
-
         if (started) {
             speak("Searching YouTube for " + query);
         } else {
             speak("Sorry, I could not start the YouTube search.");
         }
-
-        restartListeningSoon();
     }
 
     private void handleCommand(String command) {
-
         if (command.isEmpty()) {
             awaitingFollowUp = true;
             speak("Yes?");
-            restartListeningSoon();
             return;
         }
 
-        // WhatsApp commands first, so "open whatsapp chat with amma"
-        // is not caught by the "open " handler.
+        // WhatsApp commands first so "open whatsapp chat with amma" isn't caught by "open ".
         if (command.contains("whatsapp")) {
             handleWhatsAppCommand(command);
             return;
@@ -439,32 +459,24 @@ public class VamshiForegroundService extends Service implements RecognitionListe
 
         // "open maps and navigate to <destination>"
         if (command.startsWith("open maps") && command.contains("navigate to")) {
-
             String destination = command.substring(
                     command.indexOf("navigate to") + "navigate to".length()).trim();
-
             if (destination.isEmpty()) {
                 speak("Where would you like to navigate?");
-                restartListeningSoon();
                 return;
             }
-
             navigateWithMaps(destination);
             return;
         }
 
         // "open youtube and search for <query>"
         if (command.startsWith("open youtube") && command.contains("search for")) {
-
             String query = command.substring(
                     command.indexOf("search for") + "search for".length()).trim();
-
             if (query.isEmpty()) {
                 speak("What would you like to search for on YouTube?");
-                restartListeningSoon();
                 return;
             }
-
             searchYouTube(query);
             return;
         }
@@ -489,24 +501,18 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         // Time.
         if (command.equals("time") || command.contains("what time")
                 || command.contains("the time")) {
-
-            String time = DateFormat.getTimeInstance(DateFormat.SHORT)
-                    .format(new Date());
-
+            String time = DateFormat.getTimeInstance(DateFormat.SHORT).format(new Date());
             speak("The current time is " + time);
-            restartListeningSoon();
             return;
         }
 
-        // Date.
-        if (command.equals("date") || command.contains("today")
-                || command.contains("what date")) {
-
-            String date = DateFormat.getDateInstance(DateFormat.FULL)
-                    .format(new Date());
-
+        // Date (avoid hijacking normal sentences like "what's the weather today").
+        if (command.equals("date") || command.equals("today")
+                || command.contains("today's date") || command.contains("todays date")
+                || command.contains("what date") || command.contains("what day is today")
+                || command.contains("what is the date")) {
+            String date = DateFormat.getDateInstance(DateFormat.FULL).format(new Date());
             speak("Today is " + date);
-            restartListeningSoon();
             return;
         }
 
@@ -514,17 +520,13 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         if (command.equals("hi") || command.equals("hello") || command.equals("hey")
                 || command.startsWith("hi ") || command.startsWith("hello ")
                 || command.startsWith("hey ")) {
-
             speak("Hello Rakesh. I am Vamshi.");
-            restartListeningSoon();
             return;
         }
 
         // Debug command.
         if (command.equals("debug screen") || command.equals("debug youtube")) {
-            String result = VamshiAccessibilityService.debugCurrentScreen();
-            speak(result);
-            restartListeningSoon();
+            speak(VamshiAccessibilityService.debugCurrentScreen());
             return;
         }
 
@@ -533,23 +535,18 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     }
 
     private void handleWhatsAppCommand(String command) {
-
         String text = command == null ? "" : command.trim();
 
-        boolean hasTarget =
-                text.matches(".*\\b(?:to|with)\\s+.+")
-                        || text.matches("^whatsapp\\s+.+");
+        boolean hasTarget = text.matches(".*\\b(?:to|with)\\s+.+")
+                || text.matches("^whatsapp\\s+.+");
 
         if (!hasTarget) {
-
             if (text.startsWith("open whatsapp") || text.equals("whatsapp")) {
                 openAnyApp("whatsapp");
                 return;
             }
-
-            speak("Who should I send the WhatsApp message to?");
             awaitingWhatsAppName = true;
-            restartListeningSoon();
+            speak("Who should I send the WhatsApp message to?");
             return;
         }
 
@@ -557,12 +554,10 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         String message = null;
         boolean openChatOnly = false;
 
-        // Pattern 1:
-        // "send whatsapp [message] to <contact> saying/telling/that <message>"
+        // Pattern 1: "send whatsapp [message] to <contact> saying/telling/that <message>"
         Matcher m = Pattern.compile(
                 "send\\s+whatsapp(?:\\s+message)?\\s+to\\s+(.+?)\\s+(?:saying|telling|that)\\s+(.+)")
                 .matcher(text);
-
         if (m.find()) {
             contactName = m.group(1).trim();
             message = m.group(2).trim();
@@ -570,17 +565,10 @@ public class VamshiForegroundService extends Service implements RecognitionListe
 
         // Pattern 2: "send whatsapp to <contact> <message>"
         if (contactName == null) {
-
-            m = Pattern.compile(
-                    "send\\s+whatsapp(?:\\s+message)?\\s+to\\s+(.+)")
-                    .matcher(text);
-
+            m = Pattern.compile("send\\s+whatsapp(?:\\s+message)?\\s+to\\s+(.+)").matcher(text);
             if (m.find()) {
-
                 String rest = m.group(1).trim();
-
                 String[] parts = rest.split("\\s+(?:saying|that)\\s+", 2);
-
                 if (parts.length == 2) {
                     contactName = parts[0].trim();
                     message = parts[1].trim();
@@ -596,37 +584,25 @@ public class VamshiForegroundService extends Service implements RecognitionListe
 
         // Pattern 3: "tell <contact> on whatsapp [that] <message>"
         if (contactName == null) {
-
-            m = Pattern.compile(
-                    "tell\\s+(.+?)\\s+on\\s+whatsapp\\s+(?:that\\s+)?(.+)")
-                    .matcher(text);
-
+            m = Pattern.compile("tell\\s+(.+?)\\s+on\\s+whatsapp\\s+(?:that\\s+)?(.+)").matcher(text);
             if (m.find()) {
                 contactName = m.group(1).trim();
                 message = m.group(2).trim();
             }
         }
 
-        // Pattern 4: "whatsapp <contact> saying <message>"
+        // Pattern 4: "whatsapp <contact> saying/that <message>"
         if (contactName == null) {
-
-            m = Pattern.compile(
-                    "^whatsapp\\s+(.+?)\\s+(?:saying|that)\\s+(.+)")
-                    .matcher(text);
-
+            m = Pattern.compile("^whatsapp\\s+(.+?)\\s+(?:saying|that)\\s+(.+)").matcher(text);
             if (m.find()) {
                 contactName = m.group(1).trim();
                 message = m.group(2).trim();
             }
         }
 
-        // Pattern 5: "open whatsapp chat with <contact>" -> chat only.
+        // Pattern 5: "open whatsapp chat with <contact>"
         if (contactName == null) {
-
-            m = Pattern.compile(
-                    "(?:open|start)\\s+whatsapp\\s+chat\\s+with\\s+(.+)")
-                    .matcher(text);
-
+            m = Pattern.compile("(?:open|start)\\s+whatsapp\\s+chat\\s+with\\s+(.+)").matcher(text);
             if (m.find()) {
                 contactName = m.group(1).trim();
                 message = "";
@@ -634,11 +610,9 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             }
         }
 
-        // Pattern 6: "whatsapp <contact>" alone -> chat only.
+        // Pattern 6: "whatsapp <contact>"
         if (contactName == null) {
-
             m = Pattern.compile("^whatsapp\\s+(.+)$").matcher(text);
-
             if (m.find()) {
                 contactName = m.group(1).trim();
                 message = "";
@@ -647,16 +621,12 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         }
 
         if (contactName == null || contactName.isEmpty()) {
-            speak("Who should I send the WhatsApp message to?");
             awaitingWhatsAppName = true;
-            restartListeningSoon();
+            speak("Who should I send the WhatsApp message to?");
             return;
         }
 
-        // Strip trailing filler words from the contact name.
-        contactName = contactName
-                .replaceAll("\\s+(?:app|please|now)$", "")
-                .trim();
+        contactName = contactName.replaceAll("\\s+(?:app|please|now)$", "").trim();
 
         if (openChatOnly || message == null || message.isEmpty()) {
             openWhatsAppChat(contactName);
@@ -667,34 +637,27 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     }
 
     private void sendWhatsAppToContact(String spokenName, String message) {
-
         boolean hasContactsPermission = ContextCompat.checkSelfPermission(
                 this, Manifest.permission.READ_CONTACTS)
                 == PackageManager.PERMISSION_GRANTED;
 
         if (!hasContactsPermission) {
-            speak("I don't have contacts permission yet. "
-                    + "Please open the app and grant the contacts permission.");
-            restartListeningSoon();
+            speak("I don't have contacts permission yet. Please open the app and grant the contacts permission.");
             return;
         }
 
         try {
-
             ContactLookupUtil.Contact contact =
                     ContactLookupUtil.findBestMatch(this, spokenName);
 
             if (contact == null) {
                 speak("I could not find a contact named " + spokenName);
-                restartListeningSoon();
                 return;
             }
 
             String digits = contact.number.replaceAll("[^0-9]", "");
-
             if (digits.isEmpty()) {
                 speak(contact.name + " has no usable phone number.");
-                restartListeningSoon();
                 return;
             }
 
@@ -707,46 +670,37 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             // Attempt 1: wa.me pinned to WhatsApp.
             try {
                 Intent intent = new Intent(Intent.ACTION_VIEW);
-                intent.setData(Uri.parse(
-                        "https://wa.me/" + digits + "?text=" + encodedText));
+                intent.setData(Uri.parse("https://wa.me/" + digits + "?text=" + encodedText));
                 intent.setPackage("com.whatsapp");
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 startActivity(intent);
                 speakWhatsAppConfirmation(contact.name);
                 return;
-            } catch (Exception ignored) {
-            }
+            } catch (Exception ignored) {}
 
             // Attempt 2: wa.me unpinned.
             try {
                 Intent intent = new Intent(Intent.ACTION_VIEW);
-                intent.setData(Uri.parse(
-                        "https://wa.me/" + digits + "?text=" + encodedText));
+                intent.setData(Uri.parse("https://wa.me/" + digits + "?text=" + encodedText));
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 startActivity(intent);
                 speakWhatsAppConfirmation(contact.name);
                 return;
-            } catch (Exception ignored) {
-            }
+            } catch (Exception ignored) {}
 
             // Attempt 3: whatsapp:// deep link.
             try {
                 Intent intent = new Intent(Intent.ACTION_VIEW);
-                intent.setData(Uri.parse(
-                        "whatsapp://send?phone=" + digits
-                                + "&text=" + encodedText));
+                intent.setData(Uri.parse("whatsapp://send?phone=" + digits + "&text=" + encodedText));
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 startActivity(intent);
                 speakWhatsAppConfirmation(contact.name);
             } catch (Exception e) {
                 speak("Sorry, I could not open WhatsApp.");
             }
-
         } catch (Exception e) {
             speak("WhatsApp error: " + e.getClass().getSimpleName());
         }
-
-        restartListeningSoon();
     }
 
     private void openWhatsAppChat(String spokenName) {
@@ -754,18 +708,12 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     }
 
     private void speakWhatsAppConfirmation(String contactName) {
-        speak("WhatsApp chat with " + contactName
-                + " is open. Tap send when ready.");
-        restartListeningSoon();
+        speak("WhatsApp chat with " + contactName + " is open. Tap send when ready.");
     }
 
     private void navigateWithMaps(String destination) {
-
         try {
-
-            Uri mapsUri = Uri.parse(
-                    "google.navigation:q=" + Uri.encode(destination));
-
+            Uri mapsUri = Uri.parse("google.navigation:q=" + Uri.encode(destination));
             Intent mapsIntent = new Intent(Intent.ACTION_VIEW, mapsUri);
             mapsIntent.setPackage("com.google.android.apps.maps");
             mapsIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -774,26 +722,20 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                 startActivity(mapsIntent);
                 speak("Opening Maps and navigating to " + destination);
             } else {
-                Intent fallbackIntent =
-                        new Intent(Intent.ACTION_VIEW, mapsUri);
+                Intent fallbackIntent = new Intent(Intent.ACTION_VIEW, mapsUri);
                 fallbackIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 startActivity(fallbackIntent);
                 speak("Opening navigation for " + destination);
             }
-
         } catch (Exception e) {
             speak("Navigation error: " + e.getClass().getSimpleName());
         }
-
-        restartListeningSoon();
     }
 
     private void handleCallCommand(String spokenName) {
-
         if (spokenName == null || spokenName.isEmpty()) {
-            speak("Who do you want to call?");
             awaitingCallName = true;
-            restartListeningSoon();
+            speak("Who do you want to call?");
             return;
         }
 
@@ -806,324 +748,276 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                 == PackageManager.PERMISSION_GRANTED;
 
         if (!hasContactsPermission || !hasCallPermission) {
-            speak("I don't have permission to make calls yet. "
-                    + "Please open the app and grant the contacts and phone permissions.");
-            restartListeningSoon();
+            speak("I don't have permission to make calls yet. Please open the app and grant the contacts and phone permissions.");
             return;
         }
 
         try {
-
             ContactLookupUtil.Contact contact =
                     ContactLookupUtil.findBestMatch(this, spokenName);
 
             if (contact == null) {
                 speak("I could not find a contact named " + spokenName);
-                restartListeningSoon();
                 return;
             }
 
             boolean called = CallUtil.placeCall(this, contact.number);
-
             if (called) {
                 speak("Calling " + contact.name);
             } else {
                 speak("Sorry, I could not place the call.");
             }
-
         } catch (Exception e) {
             speak("Call error: " + e.getClass().getSimpleName());
         }
-
-        restartListeningSoon();
     }
 
     private void openAnyApp(String spokenAppName) {
-
         if (spokenAppName == null || spokenAppName.isEmpty()) {
             speak("Which app do you want to open?");
-            restartListeningSoon();
             return;
         }
 
         try {
-
             AppLauncherUtil.AppEntry match =
                     AppLauncherUtil.findBestMatch(this, spokenAppName);
 
             if (match == null) {
                 speak("I could not find an app called " + spokenAppName);
-                restartListeningSoon();
                 return;
             }
 
-            boolean opened;
-
-            if (VamshiAccessibilityService.isRunning()) {
-                opened = VamshiAccessibilityService.launchApp(match.packageName);
-            } else {
-                opened = AppLauncherUtil.launch(this, match.packageName);
-            }
+            boolean opened = VamshiAccessibilityService.isRunning()
+                    ? VamshiAccessibilityService.launchApp(match.packageName)
+                    : AppLauncherUtil.launch(this, match.packageName);
 
             if (opened) {
                 speak("Opening " + match.label);
             } else {
                 speak("Sorry, I could not open " + match.label);
             }
-
         } catch (Exception e) {
             speak("Open app error: " + e.getClass().getSimpleName());
         }
-
-        restartListeningSoon();
     }
 
     /*
-     * JARVIS BRAIN:
-     * Step 1: ask the backend /action route if this is an action.
-     * Step 2: if yes, run it.
-     * Step 3: if no, fall back to the normal /chat reply.
+     * Single fast call to backend /assist: returns either an action or a chat reply.
      */
     private void askAINative(String message) {
-
         new Thread(() -> {
-
             String actionJson = null;
-
-            // Step 1: action check.
-            try {
-
-                URL actionUrl = new URL(ACTION_URL);
-
-                HttpURLConnection actionConn =
-                        (HttpURLConnection) actionUrl.openConnection();
-
-                actionConn.setRequestMethod("POST");
-                actionConn.setRequestProperty("Content-Type", "application/json");
-                actionConn.setDoOutput(true);
-                actionConn.setConnectTimeout(45000);
-                actionConn.setReadTimeout(45000);
-
-                JSONObject actionBody = new JSONObject();
-                actionBody.put("message", message);
-
-                OutputStream aos = actionConn.getOutputStream();
-                aos.write(actionBody.toString().getBytes("UTF-8"));
-                aos.close();
-
-                int actionStatus = actionConn.getResponseCode();
-
-                if (actionStatus < 400) {
-
-                    BufferedReader abr = new BufferedReader(
-                            new InputStreamReader(actionConn.getInputStream()));
-
-                    StringBuilder asb = new StringBuilder();
-                    String aline;
-
-                    while ((aline = abr.readLine()) != null) {
-                        asb.append(aline);
-                    }
-
-                    abr.close();
-
-                    JSONObject actionResp = new JSONObject(asb.toString());
-
-                    if (actionResp.has("action")
-                            && !actionResp.isNull("action")) {
-
-                        actionJson = actionResp.getJSONObject("action").toString();
-                    }
-                }
-
-                actionConn.disconnect();
-
-            } catch (Exception ignored) {
-                // Action check failed — fall through to normal chat.
-            }
-
-            // Step 2: run the action if the brain found one.
-            if (actionJson != null) {
-
-                final String actionFinal = actionJson;
-
-                handler.post(() -> {
-                    runAiAction(actionFinal);
-                    restartListeningSoon();
-                });
-
-                return;
-            }
-
-            // Step 3: normal chat reply.
-            String reply;
+            String reply = null;
+            HttpURLConnection conn = null;
 
             try {
-
-                URL url = new URL(BACKEND_URL);
-
-                HttpURLConnection conn =
-                        (HttpURLConnection) url.openConnection();
-
+                URL url = new URL(ASSIST_URL);
+                conn = (HttpURLConnection) url.openConnection();
                 conn.setRequestMethod("POST");
                 conn.setRequestProperty("Content-Type", "application/json");
                 conn.setDoOutput(true);
-                conn.setConnectTimeout(45000);
-                conn.setReadTimeout(45000);
+                conn.setConnectTimeout(HTTP_TIMEOUT_MS);
+                conn.setReadTimeout(HTTP_TIMEOUT_MS);
 
                 JSONObject body = new JSONObject();
                 body.put("message", message);
 
-                OutputStream os = conn.getOutputStream();
-                os.write(body.toString().getBytes("UTF-8"));
-                os.close();
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                }
 
                 int statusCode = conn.getResponseCode();
-
-                BufferedReader br = new BufferedReader(new InputStreamReader(
-                        statusCode >= 400
-                                ? conn.getErrorStream()
-                                : conn.getInputStream()));
+                InputStream stream = statusCode >= 400
+                        ? conn.getErrorStream()
+                        : conn.getInputStream();
 
                 StringBuilder sb = new StringBuilder();
-                String line;
-
-                while ((line = br.readLine()) != null) {
-                    sb.append(line);
+                if (stream != null) {
+                    try (BufferedReader br = new BufferedReader(
+                            new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = br.readLine()) != null) {
+                            sb.append(line);
+                        }
+                    }
                 }
 
-                br.close();
-
+                String rawBody = sb.toString();
                 if (statusCode >= 400) {
                     reply = "Backend returned error code " + statusCode;
+                } else if (!rawBody.isEmpty()) {
+                    JSONObject respJson = new JSONObject(rawBody);
+                    if (respJson.has("action") && !respJson.isNull("action")) {
+                        actionJson = respJson.getJSONObject("action").toString();
+                    } else {
+                        reply = extractReply(respJson);
+                    }
                 } else {
-                    JSONObject respJson = new JSONObject(sb.toString());
-                    reply = respJson.optString("reply",
-                            "Sorry, I could not get a reply.");
+                    reply = "Sorry, I could not get a reply.";
                 }
-
-            } catch (java.net.SocketTimeoutException e) {
+            } catch (SocketTimeoutException e) {
                 reply = "The request timed out.";
-            } catch (java.net.UnknownHostException e) {
+            } catch (UnknownHostException e) {
                 reply = "There is no internet connection.";
             } catch (Exception e) {
                 reply = "Error: " + e.getClass().getSimpleName();
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
             }
 
+            final String finalAction = actionJson;
             final String finalReply = reply;
 
             handler.post(() -> {
-                speak(finalReply);
-                restartListeningSoon();
+                if (finalAction != null) {
+                    runAiAction(finalAction);
+                } else {
+                    speak(finalReply != null ? finalReply : "Sorry, I could not get a reply.");
+                }
             });
-
         }).start();
     }
 
-    /*
-     * Executes an action decided by the AI brain.
-     */
-    private void runAiAction(String actionJson) {
-
+    private String extractReply(JSONObject respJson) {
         try {
-
-            JSONObject action = new JSONObject(actionJson);
-
-            String type = action.optString("type", "");
-            String contact = action.optString("contact", "");
-            String msg = action.optString("message", "");
-            String appName = action.optString("app", "");
-            String destination = action.optString("destination", "");
-
-            switch (type) {
-
-                case "whatsapp":
-                    if (msg.isEmpty()) {
-                        openWhatsAppChat(contact);
-                    } else {
-                        sendWhatsAppToContact(contact, msg);
-                    }
-                    break;
-
-                case "call":
-                    handleCallCommand(contact);
-                    break;
-
-                case "open_app":
-                    openAnyApp(appName);
-                    break;
-
-                case "navigate":
-                    navigateWithMaps(destination);
-                    break;
-
-                default:
-                    speak("Sorry, I could not perform that action.");
-                    restartListeningSoon();
-                    break;
+            if (!respJson.has("reply") || respJson.isNull("reply")) {
+                return "Sorry, I could not get a reply.";
             }
+            Object replyObj = respJson.get("reply");
+            if (replyObj instanceof JSONArray) {
+                JSONArray arr = (JSONArray) replyObj;
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < arr.length(); i++) {
+                    Object part = arr.get(i);
+                    if (part instanceof JSONObject) {
+                        sb.append(((JSONObject) part).optString("text", part.toString()));
+                    } else {
+                        sb.append(part.toString());
+                    }
+                    if (i < arr.length() - 1) sb.append(" ");
+                }
+                return sb.toString();
+            }
+            return replyObj.toString();
+        } catch (Exception e) {
+            return respJson.optString("reply", "Sorry, I could not get a reply.");
+        }
+    }
 
+    private void runAiAction(String actionJson) {
+        try {
+            JSONObject action = new JSONObject(actionJson);
+            executeAction(
+                    action.optString("type", ""),
+                    action.optString("contact", ""),
+                    action.optString("message", ""),
+                    action.optString("app", ""),
+                    action.optString("destination", ""));
         } catch (Exception e) {
             speak("Action error: " + e.getClass().getSimpleName());
-            restartListeningSoon();
+        }
+    }
+
+    private void executeAction(
+            String type,
+            String contact,
+            String msg,
+            String appName,
+            String destination) {
+        switch (type) {
+            case "whatsapp":
+                if (msg.isEmpty()) {
+                    openWhatsAppChat(contact);
+                } else {
+                    sendWhatsAppToContact(contact, msg);
+                }
+                break;
+            case "call":
+                handleCallCommand(contact);
+                break;
+            case "open_app":
+                openAnyApp(appName);
+                break;
+            case "navigate":
+                navigateWithMaps(destination);
+                break;
+            default:
+                speak("Sorry, I could not perform that action.");
+                break;
         }
     }
 
     private void speak(String text) {
+        speak(text, listeningEnabled);
+    }
 
-        if (textToSpeech != null) {
-            textToSpeech.speak(
-                    text,
-                    TextToSpeech.QUEUE_FLUSH,
-                    null,
-                    "vamshi_utterance");
+    private void speak(String text, boolean resumeListeningAfter) {
+        if (text == null || text.trim().isEmpty()) {
+            if (resumeListeningAfter) restartListeningSoon();
+            return;
+        }
+
+        // Stop active mic so Vamshi never hears its own voice.
+        handler.removeCallbacks(startListeningRunnable);
+        cancelRecognizerSafely();
+
+        if (textToSpeech == null || !ttsReady) {
+            pendingSpeech = text;
+            if (resumeListeningAfter) restartListeningSoon();
+            return;
+        }
+
+        String utteranceId = "vamshi_utterance_" + System.currentTimeMillis();
+        activeUtteranceId = utteranceId;
+        isSpeaking = true;
+        restartAfterSpeech = resumeListeningAfter;
+
+        int result = textToSpeech.speak(
+                text,
+                TextToSpeech.QUEUE_FLUSH,
+                null,
+                utteranceId);
+
+        if (result != TextToSpeech.SUCCESS) {
+            isSpeaking = false;
+            restartAfterSpeech = false;
+            if (resumeListeningAfter) restartListeningSoon();
         }
     }
 
     @Override
     public void onError(int error) {
-        restartListeningSoon();
+        if (!micPausedByUi && !isSpeaking) {
+            restartListeningSoon();
+        }
     }
 
-    @Override
-    public void onReadyForSpeech(Bundle params) {
-    }
-
-    @Override
-    public void onBeginningOfSpeech() {
-    }
-
-    @Override
-    public void onRmsChanged(float rmsdB) {
-    }
-
-    @Override
-    public void onBufferReceived(byte[] buffer) {
-    }
-
-    @Override
-    public void onEndOfSpeech() {
-    }
-
-    @Override
-    public void onPartialResults(Bundle partialResults) {
-    }
-
-    @Override
-    public void onEvent(int eventType, Bundle params) {
-    }
+    @Override public void onReadyForSpeech(Bundle params) {}
+    @Override public void onBeginningOfSpeech() {}
+    @Override public void onRmsChanged(float rmsdB) {}
+    @Override public void onBufferReceived(byte[] buffer) {}
+    @Override public void onEndOfSpeech() {}
+    @Override public void onPartialResults(Bundle partialResults) {}
+    @Override public void onEvent(int eventType, Bundle params) {}
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
-        // Restart ourselves if the user swipes the app away.
-        Intent restartIntent =
-                new Intent(this, VamshiForegroundService.class);
-        ContextCompat.startForegroundService(this, restartIntent);
+        try {
+            Intent restartIntent = new Intent(this, VamshiForegroundService.class);
+            ContextCompat.startForegroundService(this, restartIntent);
+        } catch (Exception ignored) {
+            // Android 12+ may restrict background FGS restart when swiped away.
+        }
         super.onTaskRemoved(rootIntent);
     }
 
     @Override
     public void onDestroy() {
+        if (handler != null) {
+            handler.removeCallbacksAndMessages(null);
+        }
 
         if (wakeLock != null && wakeLock.isHeld()) {
             wakeLock.release();
@@ -1131,21 +1025,23 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         }
 
         if (speechRecognizer != null) {
-            speechRecognizer.destroy();
+            try {
+                speechRecognizer.destroy();
+            } catch (Exception ignored) {}
+            speechRecognizer = null;
         }
 
         if (textToSpeech != null) {
-            textToSpeech.shutdown();
+            try {
+                textToSpeech.shutdown();
+            } catch (Exception ignored) {}
+            textToSpeech = null;
         }
 
-        // Self-restart if the system kills us.
         try {
-            Intent restartIntent =
-                    new Intent(this, VamshiForegroundService.class);
+            Intent restartIntent = new Intent(this, VamshiForegroundService.class);
             ContextCompat.startForegroundService(this, restartIntent);
-        } catch (Exception ignored) {
-            // App is being uninstalled or stopped — don't crash.
-        }
+        } catch (Exception ignored) {}
 
         super.onDestroy();
     }
