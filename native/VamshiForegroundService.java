@@ -54,16 +54,20 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     private static final String CHANNEL_ID = "vamshi_service_channel";
     private static final int NOTIFICATION_ID = 1001;
     private static final int HTTP_TIMEOUT_MS = 45000;
-    private static final long SPEECH_TIMEOUT_MS = 12000;
+    private static final long SPEECH_TIMEOUT_MS = 25000;
     private static final long LISTEN_WATCHDOG_MS = 20000;
+    private static final long CONVERSATION_TIMEOUT_MS = 12000;
 
     private static final String ASSIST_URL =
             "https://vamshi-backend-y6ja.onrender.com/assist";
     private static final String CHAT_URL =
             "https://vamshi-backend-y6ja.onrender.com/chat";
+    private static final String TTS_URL =
+            "https://vamshi-backend-y6ja.onrender.com/tts";
 
     private SpeechRecognizer speechRecognizer;
     private TextToSpeech textToSpeech;
+    private JarvisVoicePlayer jarvisVoicePlayer;
     private AudioManager audioManager;
     private NotificationManager notificationManager;
     private Handler handler;
@@ -81,6 +85,8 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     private boolean awaitingFollowUp = false;
     private boolean awaitingCallName = false;
     private boolean awaitingWhatsAppName = false;
+    private boolean inConversationMode = false;
+    private boolean keepConversationAfterSpeech = false;
 
     private final Runnable startListeningRunnable = this::startListening;
 
@@ -89,9 +95,22 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         initSpeechRecognizer();
     };
 
+    private final Runnable conversationTimeoutRunnable = () -> {
+        if (inConversationMode && !isSpeaking) {
+            endConversationMode();
+            if (listeningEnabled && !micPausedByUi && !isMediaOrCallActive()) {
+                updateNotification("Listening for \"Vamshi\"...");
+            }
+        }
+    };
+
     private final Runnable speechTimeoutRunnable = () -> {
         if (isSpeaking) {
+            if (jarvisVoicePlayer != null) {
+                jarvisVoicePlayer.stop();
+            }
             isSpeaking = false;
+            keepConversationAfterSpeech = false;
             boolean shouldResume = restartAfterSpeech;
             restartAfterSpeech = false;
             if (shouldResume && listeningEnabled && !micPausedByUi) {
@@ -123,6 +142,8 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             wakeLock.acquire();
         }
 
+        jarvisVoicePlayer = new JarvisVoicePlayer(this, TTS_URL);
+        jarvisVoicePlayer.setVoice("jarvis");
         initTextToSpeech();
     }
 
@@ -155,6 +176,8 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             String control = intent.getStringExtra("control");
             if ("pause_mic".equals(control)) {
                 micPausedByUi = true;
+                endConversationMode();
+                if (jarvisVoicePlayer != null) jarvisVoicePlayer.stop();
                 clearListeningCallbacks();
                 destroyRecognizerSafely();
                 updateNotification("Paused (using app mic)");
@@ -331,15 +354,45 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         });
     }
 
+    private void endConversationMode() {
+        inConversationMode = false;
+        keepConversationAfterSpeech = false;
+        if (handler != null) {
+            handler.removeCallbacks(conversationTimeoutRunnable);
+        }
+    }
+
+    private boolean isConversationExitPhrase(String text) {
+        if (text == null) return false;
+        String t = text.toLowerCase(Locale.US).replaceAll("[^a-z\\s']", "").trim();
+        return t.equals("stop")
+                || t.equals("thanks")
+                || t.equals("thank you")
+                || t.equals("thanks vamshi")
+                || t.equals("thank you vamshi")
+                || t.equals("bye")
+                || t.equals("goodbye")
+                || t.equals("never mind")
+                || t.equals("nevermind")
+                || t.equals("that's all")
+                || t.equals("thats all")
+                || t.equals("cancel")
+                || t.equals("exit")
+                || t.equals("no thanks")
+                || t.equals("nothing");
+    }
+
     private void onSpeechFinished(String utteranceId) {
         if (!activeUtteranceId.equals(utteranceId)) {
             return;
         }
         handler.removeCallbacks(speechTimeoutRunnable);
         isSpeaking = false;
+        inConversationMode = keepConversationAfterSpeech;
+        keepConversationAfterSpeech = false;
         if (restartAfterSpeech) {
             restartAfterSpeech = false;
-            scheduleRecreateAndListen(400);
+            scheduleRecreateAndListen(350);
         }
     }
 
@@ -436,7 +489,13 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                     "android.speech.extra.SPEECH_INPUT_MINIMUM_LENGTH_MILLIS",
                     3000);
 
-            updateNotification("Listening for \"Vamshi\"...");
+            if (inConversationMode) {
+                updateNotification("In conversation... (say \"stop\" to end)");
+                handler.removeCallbacks(conversationTimeoutRunnable);
+                handler.postDelayed(conversationTimeoutRunnable, CONVERSATION_TIMEOUT_MS);
+            } else {
+                updateNotification("Listening for \"Vamshi\"...");
+            }
             handler.removeCallbacks(listenWatchdogRunnable);
             handler.postDelayed(listenWatchdogRunnable, LISTEN_WATCHDOG_MS);
 
@@ -507,6 +566,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         }
 
         if (wakeHeard != null) {
+            handler.removeCallbacks(conversationTimeoutRunnable);
             String command = wakeHeard
                     .replace("hey vamshi", "")
                     .replace("hey vamsi", "")
@@ -516,6 +576,17 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                     .replace("wamsi", "")
                     .trim();
             handleCommand(command);
+            return;
+        }
+
+        if (inConversationMode) {
+            handler.removeCallbacks(conversationTimeoutRunnable);
+            if (isConversationExitPhrase(primary)) {
+                endConversationMode();
+                speak("Anytime, sir.", listeningEnabled, false);
+                return;
+            }
+            handleCommand(primary);
             return;
         }
 
@@ -539,7 +610,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     private void handleCommand(String command) {
         if (command.isEmpty()) {
             awaitingFollowUp = true;
-            speak("Yes?");
+            speak("Yes, sir?", listeningEnabled, true);
             return;
         }
 
@@ -588,7 +659,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         if (command.equals("time") || command.contains("what time")
                 || command.contains("the time")) {
             String time = DateFormat.getTimeInstance(DateFormat.SHORT).format(new Date());
-            speak("The current time is " + time);
+            speak("It is " + time + ", sir.", listeningEnabled, true);
             return;
         }
 
@@ -597,14 +668,14 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                 || command.contains("what date") || command.contains("what day is today")
                 || command.contains("what is the date")) {
             String date = DateFormat.getDateInstance(DateFormat.FULL).format(new Date());
-            speak("Today is " + date);
+            speak("Today is " + date + ".", listeningEnabled, true);
             return;
         }
 
         if (command.equals("hi") || command.equals("hello") || command.equals("hey")
                 || command.startsWith("hi ") || command.startsWith("hello ")
                 || command.startsWith("hey ")) {
-            speak("Hello Rakesh. I am Vamshi.");
+            speak("Hello, sir. All systems ready.", listeningEnabled, true);
             return;
         }
 
@@ -620,7 +691,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
 
         askAINative(command);
     }
-
+    
     private void handleWhatsAppCommand(String command) {
         String text = command == null ? "" : command.trim();
 
@@ -721,7 +792,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         boolean hasContactsPermission = ContextCompat.checkSelfPermission(
                 this, Manifest.permission.READ_CONTACTS)
                 == PackageManager.PERMISSION_GRANTED;
-
         if (!hasContactsPermission) {
             speak("I don't have contacts permission yet. Please open the app and grant the contacts permission.");
             return;
@@ -730,7 +800,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         try {
             ContactLookupUtil.Contact contact =
                     ContactLookupUtil.findBestMatch(this, spokenName);
-
             if (contact == null) {
                 speak("I could not find a contact named " + spokenName);
                 return;
@@ -795,7 +864,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             Intent mapsIntent = new Intent(Intent.ACTION_VIEW, mapsUri);
             mapsIntent.setPackage("com.google.android.apps.maps");
             mapsIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-
             if (mapsIntent.resolveActivity(getPackageManager()) != null) {
                 startActivity(mapsIntent);
                 speak("Opening Maps and navigating to " + destination);
@@ -820,7 +888,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         boolean hasContactsPermission = ContextCompat.checkSelfPermission(
                 this, Manifest.permission.READ_CONTACTS)
                 == PackageManager.PERMISSION_GRANTED;
-
         boolean hasCallPermission = ContextCompat.checkSelfPermission(
                 this, Manifest.permission.CALL_PHONE)
                 == PackageManager.PERMISSION_GRANTED;
@@ -833,7 +900,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         try {
             ContactLookupUtil.Contact contact =
                     ContactLookupUtil.findBestMatch(this, spokenName);
-
             if (contact == null) {
                 speak("I could not find a contact named " + spokenName);
                 return;
@@ -859,7 +925,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         try {
             AppLauncherUtil.AppEntry match =
                     AppLauncherUtil.findBestMatch(this, spokenAppName);
-
             if (match == null) {
                 speak("I could not find an app called " + spokenAppName);
                 return;
@@ -1002,9 +1067,13 @@ public class VamshiForegroundService extends Service implements RecognitionListe
 
             handler.post(() -> {
                 if (finalAction != null) {
+                    endConversationMode();
                     runAiAction(finalAction);
                 } else {
-                    speak(finalReply != null ? finalReply : "Sorry, I could not get a reply.");
+                    speak(
+                            finalReply != null ? finalReply : "I hit a snag there, sir.",
+                            listeningEnabled,
+                            true);
                 }
             });
         }).start();
@@ -1042,7 +1111,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             executeAction(
                     action.optString("type", ""),
                     action.optString("contact", ""),
-action.optString("message", ""),
+                    action.optString("message", ""),
                     action.optString("app", ""),
                     action.optString("destination", ""));
         } catch (Exception e) {
@@ -1080,33 +1149,63 @@ action.optString("message", ""),
     }
 
     private void speak(String text) {
-        speak(text, listeningEnabled);
+        speak(text, listeningEnabled, false);
     }
 
     private void speak(String text, boolean resumeListeningAfter) {
+        speak(text, resumeListeningAfter, false);
+    }
+
+    private void speak(String text, boolean resumeListeningAfter, boolean continueConversation) {
         if (text == null || text.trim().isEmpty()) {
             if (resumeListeningAfter) restartListeningSoon();
             return;
         }
 
+        handler.removeCallbacks(conversationTimeoutRunnable);
         clearListeningCallbacks();
         destroyRecognizerSafely();
 
-        if (textToSpeech == null || !ttsReady) {
-            pendingSpeech = text;
-            if (resumeListeningAfter) scheduleRecreateAndListen(500);
-            return;
+        if (jarvisVoicePlayer != null) {
+            jarvisVoicePlayer.stop();
+        }
+        if (textToSpeech != null) {
+            try {
+                textToSpeech.stop();
+            } catch (Exception ignored) {}
         }
 
-        String utteranceId = "vamshi_utterance_" + System.currentTimeMillis();
+        final String utteranceId = "vamshi_utterance_" + System.currentTimeMillis();
         activeUtteranceId = utteranceId;
         isSpeaking = true;
         restartAfterSpeech = resumeListeningAfter;
+        keepConversationAfterSpeech = continueConversation && resumeListeningAfter;
         updateNotification("Speaking...");
 
-        // Safety timeout in case the TTS engine never invokes onDone().
+        // Safety timeout in case neural download or local TTS never completes.
         handler.removeCallbacks(speechTimeoutRunnable);
         handler.postDelayed(speechTimeoutRunnable, SPEECH_TIMEOUT_MS);
+
+        if (jarvisVoicePlayer != null) {
+            jarvisVoicePlayer.speak(
+                    text,
+                    () -> onSpeechFinished(utteranceId),
+                    () -> speakWithLocalTts(text, utteranceId));
+        } else {
+            speakWithLocalTts(text, utteranceId);
+        }
+    }
+
+    private void speakWithLocalTts(String text, String utteranceId) {
+        if (!activeUtteranceId.equals(utteranceId)) {
+            return;
+        }
+
+        if (textToSpeech == null || !ttsReady) {
+            pendingSpeech = text;
+            onSpeechFinished(utteranceId);
+            return;
+        }
 
         int result = textToSpeech.speak(
                 text,
@@ -1115,10 +1214,7 @@ action.optString("message", ""),
                 utteranceId);
 
         if (result != TextToSpeech.SUCCESS) {
-            handler.removeCallbacks(speechTimeoutRunnable);
-            isSpeaking = false;
-            restartAfterSpeech = false;
-            if (resumeListeningAfter) scheduleRecreateAndListen(500);
+            onSpeechFinished(utteranceId);
         }
     }
 
@@ -1143,6 +1239,7 @@ action.optString("message", ""),
     @Override
     public void onBeginningOfSpeech() {
         handler.removeCallbacks(listenWatchdogRunnable);
+        handler.removeCallbacks(conversationTimeoutRunnable);
     }
 
     @Override public void onReadyForSpeech(Bundle params) {}
@@ -1173,6 +1270,11 @@ action.optString("message", ""),
         }
 
         destroyRecognizerSafely();
+
+        if (jarvisVoicePlayer != null) {
+            jarvisVoicePlayer.release();
+            jarvisVoicePlayer = null;
+        }
 
         if (textToSpeech != null) {
             try {
