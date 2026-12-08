@@ -64,10 +64,13 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             "https://vamshi-backend-y6ja.onrender.com/chat";
     private static final String TTS_URL =
             "https://vamshi-backend-y6ja.onrender.com/tts";
+    private static final String VISION_URL =
+            "https://vamshi-backend-y6ja.onrender.com/vision";
 
     private SpeechRecognizer speechRecognizer;
     private TextToSpeech textToSpeech;
     private JarvisVoicePlayer jarvisVoicePlayer;
+    private JarvisVisionHelper jarvisVisionHelper;
     private AudioManager audioManager;
     private NotificationManager notificationManager;
     private Handler handler;
@@ -144,6 +147,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
 
         jarvisVoicePlayer = new JarvisVoicePlayer(this, TTS_URL);
         jarvisVoicePlayer.setVoice("jarvis");
+        jarvisVisionHelper = new JarvisVisionHelper(this, VISION_URL);
         initTextToSpeech();
     }
 
@@ -159,10 +163,20 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         Notification notification = buildNotification(initialStatus);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            int type = hasMic
+            boolean hasCam = ContextCompat.checkSelfPermission(
+                    this, Manifest.permission.CAMERA)
+                    == PackageManager.PERMISSION_GRANTED;
+            int baseType = hasMic
                     ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                     : ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
-            startForeground(NOTIFICATION_ID, notification, type);
+            int fullType = (hasMic && hasCam)
+                    ? (baseType | ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+                    : baseType;
+            try {
+                startForeground(NOTIFICATION_ID, notification, fullType);
+            } catch (Exception e) {
+                startForeground(NOTIFICATION_ID, notification, baseType);
+            }
         } else {
             startForeground(NOTIFICATION_ID, notification);
         }
@@ -520,7 +534,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     private void restartListeningSoon() {
         scheduleListening(500);
     }
-
     @Override
     public void onResults(Bundle results) {
         handler.removeCallbacks(listenWatchdogRunnable);
@@ -684,6 +697,14 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             return;
         }
 
+        if (tryHandleInstantDeviceCommand(command)) {
+            return;
+        }
+
+        if (tryHandleVisionCommand(command)) {
+            return;
+        }
+
         if (isScreenQuery(command)) {
             handleScreenQuery(command);
             return;
@@ -691,7 +712,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
 
         askAINative(command);
     }
-    
+
     private void handleWhatsAppCommand(String command) {
         String text = command == null ? "" : command.trim();
 
@@ -944,6 +965,148 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         }
     }
 
+    private boolean tryHandleInstantDeviceCommand(String command) {
+        if (command.contains("flashlight") || command.contains("torch")) {
+            if (command.contains("off") || command.contains("stop") || command.contains("close")) {
+                speak(DeviceControlHelper.setFlashlight(this, false), listeningEnabled, true);
+                return true;
+            }
+            if (command.contains("on") || command.contains("start") || command.contains("open")) {
+                speak(DeviceControlHelper.setFlashlight(this, true), listeningEnabled, true);
+                return true;
+            }
+        }
+
+        if (command.equals("mute") || command.contains("mute volume") || command.contains("silent volume")) {
+            speak(DeviceControlHelper.adjustVolume(this, "mute"), listeningEnabled, true);
+            return true;
+        }
+        if (command.equals("unmute") || command.contains("unmute volume")) {
+            speak(DeviceControlHelper.adjustVolume(this, "unmute"), listeningEnabled, true);
+            return true;
+        }
+        if (command.contains("volume up") || command.contains("increase volume")
+                || command.contains("raise volume") || command.contains("turn up the volume")) {
+            speak(DeviceControlHelper.adjustVolume(this, "up"), listeningEnabled, true);
+            return true;
+        }
+        if (command.contains("volume down") || command.contains("decrease volume")
+                || command.contains("lower volume") || command.contains("turn down the volume")) {
+            speak(DeviceControlHelper.adjustVolume(this, "down"), listeningEnabled, true);
+            return true;
+        }
+        if (command.contains("max volume") || command.contains("full volume") || command.contains("volume full")) {
+            speak(DeviceControlHelper.adjustVolume(this, "max"), listeningEnabled, true);
+            return true;
+        }
+
+        if (command.contains("battery level") || command.contains("battery percentage")
+                || command.contains("how much battery") || command.equals("battery")
+                || command.contains("check battery") || command.contains("battery status")) {
+            speak(DeviceControlHelper.getBatteryStatus(this), listeningEnabled, true);
+            return true;
+        }
+
+        if (command.equals("lock screen") || command.equals("lock my phone")
+                || command.equals("lock the phone") || command.equals("lock the screen")) {
+            endConversationMode();
+            speak(DeviceControlHelper.lockScreen());
+            return true;
+        }
+
+        if (command.contains("take screenshot") || command.contains("take a screenshot")
+                || command.equals("screenshot")) {
+            speak(DeviceControlHelper.takeScreenshot(), listeningEnabled, true);
+            return true;
+        }
+
+        if (command.equals("go home") || command.equals("home screen") || command.equals("go to home")) {
+            speak(DeviceControlHelper.goHome(this), listeningEnabled, true);
+            return true;
+        }
+
+        if (command.equals("go back") || command.equals("press back") || command.equals("back screen")) {
+            speak(DeviceControlHelper.goBack(), listeningEnabled, true);
+            return true;
+        }
+
+        return false;
+    }
+    private boolean tryHandleVisionCommand(String command) {
+        if (jarvisVisionHelper == null) return false;
+
+        if (command.contains("forget my face") || command.contains("delete my face")) {
+            jarvisVisionHelper.forgetSavedFace();
+            speak("Done, Rakesh. I cleared your saved face photo.", listeningEnabled, true);
+            return true;
+        }
+
+        if (command.contains("remember my face") || command.contains("save my face")
+                || command.contains("learn my face") || command.contains("scan my face")
+                || command.contains("remember this is me") || command.contains("remember how i look")) {
+            runVoiceVision("Remember Rakesh's face from this photo.", true, true);
+            return true;
+        }
+
+        boolean frontQuery = command.contains("can you see me")
+                || command.contains("can u see me")
+                || command.contains("do you see me")
+                || command.contains("are you seeing me")
+                || command.contains("look at me")
+                || command.contains("how do i look")
+                || command.contains("how am i looking")
+                || command.contains("who is this")
+                || command.contains("who am i")
+                || command.contains("do you recognize me")
+                || command.contains("do you know who i am")
+                || command.contains("check my face")
+                || command.contains("see my face")
+                || command.contains("front camera");
+
+        if (frontQuery) {
+            runVoiceVision(command, true, false);
+            return true;
+        }
+
+        boolean backQuery = command.equals("what is this")
+                || command.startsWith("what is this ")
+                || command.contains("what am i holding")
+                || command.contains("what is in my hand")
+                || command.contains("what's in my hand")
+                || command.contains("what is in front of me")
+                || command.contains("what's in front of me")
+                || command.contains("whats in front of me")
+                || command.contains("look at this")
+                || command.contains("see this")
+                || command.contains("read this paper")
+                || command.contains("read this page")
+                || command.contains("read this book")
+                || command.contains("describe what you see")
+                || command.contains("what can you see")
+                || command.contains("back camera");
+
+        if (backQuery) {
+            runVoiceVision(command, false, false);
+            return true;
+        }
+
+        return false;
+    }
+
+    private void runVoiceVision(String prompt, boolean useFrontCamera, boolean saveAsMyFace) {
+        handler.removeCallbacks(conversationTimeoutRunnable);
+        clearListeningCallbacks();
+        destroyRecognizerSafely();
+        updateNotification(saveAsMyFace ? "Scanning your face..." : "Looking...");
+
+        jarvisVisionHelper.captureAndAsk(prompt, useFrontCamera, saveAsMyFace, reply -> {
+            String spoken = (reply != null && !reply.trim().isEmpty())
+                    ? reply
+                    : "I tried looking, but could not get a clear view.";
+            speak(spoken, listeningEnabled, true);
+        });
+    }
+
     private boolean isScreenQuery(String command) {
         return command.contains("on my screen")
                 || command.contains("on this screen")
@@ -1108,12 +1271,56 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     private void runAiAction(String actionJson) {
         try {
             JSONObject action = new JSONObject(actionJson);
-            executeAction(
-                    action.optString("type", ""),
-                    action.optString("contact", ""),
-                    action.optString("message", ""),
-                    action.optString("app", ""),
-                    action.optString("destination", ""));
+            String type = action.optString("type", "");
+            switch (type) {
+                case "flashlight": {
+                    boolean on = !"off".equalsIgnoreCase(action.optString("state", "on"));
+                    speak(DeviceControlHelper.setFlashlight(this, on), listeningEnabled, true);
+                    return;
+                }
+                case "volume":
+                    speak(DeviceControlHelper.adjustVolume(this, action.optString("direction", "up")),
+                            listeningEnabled, true);
+                    return;
+                case "battery":
+                    speak(DeviceControlHelper.getBatteryStatus(this), listeningEnabled, true);
+                    return;
+                case "alarm":
+                    speak(DeviceControlHelper.setAlarm(
+                            this,
+                            action.optInt("hour", -1),
+                            action.optInt("minute", 0),
+                            action.optString("label", "")),
+                            listeningEnabled, true);
+                    return;
+                case "timer":
+                    speak(DeviceControlHelper.setTimer(
+                            this,
+                            action.optInt("seconds", 0),
+                            action.optString("label", "")),
+                            listeningEnabled, true);
+                    return;
+                case "lock_screen":
+                    endConversationMode();
+                    speak(DeviceControlHelper.lockScreen());
+                    return;
+                case "screenshot":
+                    speak(DeviceControlHelper.takeScreenshot(), listeningEnabled, true);
+                    return;
+                case "go_home":
+                    speak(DeviceControlHelper.goHome(this), listeningEnabled, true);
+                    return;
+                case "go_back":
+                    speak(DeviceControlHelper.goBack(), listeningEnabled, true);
+                    return;
+                default:
+                    executeAction(
+                            type,
+                            action.optString("contact", ""),
+                            action.optString("message", ""),
+                            action.optString("app", ""),
+                            action.optString("destination", ""));
+            }
         } catch (Exception e) {
             speak("Action error: " + e.getClass().getSimpleName());
         }
