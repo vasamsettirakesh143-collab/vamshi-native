@@ -701,12 +701,12 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             return;
         }
 
-        if (tryHandleVisionCommand(command)) {
+        if (isScreenQuery(command)) {
+            handleScreenQuery(command);
             return;
         }
 
-        if (isScreenQuery(command)) {
-            handleScreenQuery(command);
+        if (tryHandleVisionCommand(command)) {
             return;
         }
 
@@ -1108,55 +1108,37 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     }
 
     private boolean isScreenQuery(String command) {
-        return command.contains("on my screen")
-                || command.contains("on this screen")
-                || command.contains("on the screen")
-                || command.contains("read my screen")
-                || command.contains("read this screen")
-                || command.contains("read the screen")
-                || command.contains("summarize screen")
-                || command.contains("summarize my screen")
-                || command.contains("summarize this screen")
-                || command.contains("summarize the screen")
-                || command.contains("summary of this screen")
-                || command.contains("explain my screen")
-                || command.contains("explain this screen")
-                || command.contains("describe my screen")
-                || command.contains("describe this screen")
-                || command.contains("check my screen")
-                || command.contains("look at my screen")
-                || command.contains("see my screen")
-                || command.contains("reply to this message")
+        return command.contains("screen")
+                || command.contains("this photo")
+                || command.contains("this picture")
+                || command.contains("this image")
+                || command.contains("this post")
+                || command.contains("this meme")
+                || command.contains("this chat")
+                || command.contains("this message")
+                || command.contains("reply to this")
                 || command.contains("what should i reply")
                 || command.contains("suggest a reply");
     }
 
     private void handleScreenQuery(String command) {
         if (!VamshiAccessibilityService.isRunning()) {
-            speak("Please enable the Vamshi accessibility service first.");
+            speak("Please enable the Vamshi accessibility service in Settings first, Rakesh.");
             return;
         }
 
-        String screenText = VamshiAccessibilityService.debugCurrentScreen();
-        if (screenText == null
-                || screenText.trim().isEmpty()
-                || screenText.startsWith("Accessibility service is not running")
-                || screenText.startsWith("I cannot read the current screen")
-                || screenText.startsWith("No readable elements found")) {
-            speak("I cannot read anything on the current screen.");
-            return;
-        }
+        handler.removeCallbacks(conversationTimeoutRunnable);
+        clearListeningCallbacks();
+        destroyRecognizerSafely();
+        updateNotification("Looking at screen...");
 
-        String prompt = "The user asked about their Android phone screen: \""
-                + command
-                + "\".\nHere is the visible text captured from the screen:\n"
-                + screenText
-                + "\n\nAnswer briefly and naturally in 2 to 4 spoken sentences with no markdown or bullet points.";
-
-        updateNotification("Reading screen...");
-        askBackend(CHAT_URL, prompt, false);
+        JarvisScreenHelper.analyzeScreen(command, VISION_URL, CHAT_URL, reply -> {
+            String spoken = (reply != null && !reply.trim().isEmpty())
+                    ? reply
+                    : "I looked at your screen, but could not describe it clearly.";
+            speak(spoken, listeningEnabled, true);
+        });
     }
-
     private void askAINative(String message) {
         updateNotification("Thinking...");
         askBackend(ASSIST_URL, message, true);
