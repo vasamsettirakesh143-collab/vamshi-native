@@ -4,6 +4,9 @@ import android.Manifest;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.SurfaceTexture;
+import android.hardware.Camera;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -31,22 +34,28 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
 import java.net.URL;
+import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Locale;
 
 public class MainActivity extends AppCompatActivity implements RecognitionListener {
 
-    private static final String BACKEND_URL =
-            "https://vamshi-backend-y6ja.onrender.com/chat";
-    private static final String ACTION_URL =
-            "https://vamshi-backend-y6ja.onrender.com/action";
+    private static final String ASSIST_URL =
+            "https://vamshi-backend-y6ja.onrender.com/assist";
     private static final String VISION_URL =
             "https://vamshi-backend-y6ja.onrender.com/vision";
 
     private static final int PERMISSIONS_REQUEST = 100;
+    private static final int HTTP_TIMEOUT_MS = 45000;
+    private static final int MAX_VISION_DIMENSION = 1280;
 
     private RecyclerView chatRecyclerView;
     private EditText messageInput;
@@ -59,6 +68,16 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
 
     private SpeechRecognizer speechRecognizer;
     private boolean micActive = false;
+
+    private static class HttpResult {
+        final int statusCode;
+        final String body;
+
+        HttpResult(int statusCode, String body) {
+            this.statusCode = statusCode;
+            this.body = body;
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -97,10 +116,7 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             });
 
             requestNeededPermissions();
-
-            Intent serviceIntent = new Intent(this, VamshiForegroundService.class);
-            ContextCompat.startForegroundService(this, serviceIntent);
-
+            startBackgroundService();
             checkAccessibilityPrompt();
             requestIgnoreBatteryOptimization();
 
@@ -118,6 +134,22 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             root.addView(errorView);
         }
     }
+
+    private void startBackgroundService() {
+        try {
+            Intent serviceIntent = new Intent(this, VamshiForegroundService.class);
+            ContextCompat.startForegroundService(this, serviceIntent);
+        } catch (Exception ignored) {}
+    }
+
+    private void sendServiceControl(String control) {
+        try {
+            Intent intent = new Intent(this, VamshiForegroundService.class);
+            intent.putExtra("control", control);
+            ContextCompat.startForegroundService(this, intent);
+        } catch (Exception ignored) {}
+    }
+
     private void checkAccessibilityPrompt() {
         if (VamshiAccessibilityService.isRunning()) return;
 
@@ -175,9 +207,11 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == PERMISSIONS_REQUEST) {
             boolean micGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
-            if (!micGranted) {
-                statusText.setText("Microphone permission needed for voice");
-                statusText.setTextColor(0xFFFF7043);
+            if (micGranted) {
+                startBackgroundService();
+                setStatus("Ready", 0xFF8BC34A);
+            } else {
+                setStatus("Microphone permission needed for voice", 0xFFFF7043);
             }
         }
     }
@@ -187,204 +221,238 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
         if (text.isEmpty()) return;
 
         messageInput.setText("");
-        chatMessages.add(new ChatMessage(text, true));
-        chatAdapter.notifyItemInserted(chatMessages.size() - 1);
-        scrollToBottom();
-
-        statusText.setText("Thinking...");
-        statusText.setTextColor(0xFFFFD54F);
-
+        appendMessage(text, true);
+        setStatus("Thinking...", 0xFFFFD54F);
         askBackend(text);
     }
 
     private boolean isVisionQuery(String text) {
-        String lower = text.toLowerCase();
-        return lower.contains("see me") || lower.contains("look at") || lower.contains("dress") || 
-               lower.contains("wearing") || lower.contains("what do you see") || lower.contains("front of you");
+        String lower = text.toLowerCase(Locale.US);
+        return lower.contains("see me") || lower.contains("look at") || lower.contains("dress")
+                || lower.contains("wearing") || lower.contains("what do you see")
+                || lower.contains("front of you");
     }
 
     private void askBackend(String message) {
-
-        new Thread(() -> {
-
-            if (isVisionQuery(message)) {
-                try {
-                    android.hardware.Camera cam = null;
-                    try {
-                        cam = android.hardware.Camera.open(android.hardware.Camera.CameraInfo.CAMERA_FACING_FRONT);
-                        cam.setPreviewTexture(new android.graphics.SurfaceTexture(10));
-                        cam.startPreview();
-                        cam.takePicture(null, null, (data, camera) -> {
-                            try {
-                                camera.stopPreview();
-                                camera.release();
-                                
-                                Bitmap bitmap = android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length);
-                                java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
-                                bitmap.compress(Bitmap.CompressFormat.JPEG, 80, baos);
-                                String encoded = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
-
-                                URL visionUrl = new URL(VISION_URL);
-                                HttpURLConnection vConn = (HttpURLConnection) visionUrl.openConnection();
-                                vConn.setRequestMethod("POST");
-                                vConn.setRequestProperty("Content-Type", "application/json");
-                                vConn.setDoOutput(true);
-
-                                JSONObject vBody = new JSONObject();
-                                vBody.put("message", message);
-                                
-                                JSONObject imgObj = new JSONObject();
-                                imgObj.put("image", "data:image/jpeg;base64," + encoded);
-                                vBody.put("image", imgObj);
-
-                                OutputStream vos = vConn.getOutputStream();
-                                vos.write(vBody.toString().getBytes("UTF-8"));
-                                vos.close();
-
-                                BufferedReader vbr = new BufferedReader(new InputStreamReader(vConn.getInputStream()));
-                                StringBuilder vsb = new StringBuilder();
-                                String vline;
-                                while ((vline = vbr.readLine()) != null) {
-                                    vsb.append(vline);
-                                }
-                                vbr.close();
-
-                                JSONObject vResp = new JSONObject(vsb.toString());
-                                final String vReply = vResp.optString("reply", "I cannot see clearly.");
-
-                                runOnUiThread(() -> {
-                                    chatMessages.add(new ChatMessage(vReply, false));
-                                    chatAdapter.notifyItemInserted(chatMessages.size() - 1);
-                                    scrollToBottom();
-                                    statusText.setText("Ready");
-                                    statusText.setTextColor(0xFF8BC34A);
-                                });
-
-                            } catch (Exception e) {
-                                runOnUiThread(() -> {
-                                    chatMessages.add(new ChatMessage("Vision error: " + e.getMessage(), false));
-                                    chatAdapter.notifyItemInserted(chatMessages.size() - 1);
-                                    scrollToBottom();
-                                    statusText.setText("Ready");
-                                    statusText.setTextColor(0xFF8BC34A);
-                                });
-                            }
-                        });
-                        return;
-                    } catch (Exception camEx) {
-                        if (cam != null) {
-                            try { cam.release(); } catch (Exception ignored) {}
-                        }
-                    }
-                } catch (Exception ignored) {}
-            }
-                        String actionJson = null;
-
-            try {
-                URL actionUrl = new URL(ACTION_URL);
-                HttpURLConnection actionConn = (HttpURLConnection) actionUrl.openConnection();
-                actionConn.setRequestMethod("POST");
-                actionConn.setRequestProperty("Content-Type", "application/json");
-                actionConn.setDoOutput(true);
-                actionConn.setConnectTimeout(45000);
-                actionConn.setReadTimeout(45000);
-
-                JSONObject actionBody = new JSONObject();
-                actionBody.put("message", message);
-
-                OutputStream aos = actionConn.getOutputStream();
-                aos.write(actionBody.toString().getBytes("UTF-8"));
-                aos.close();
-
-                int actionStatus = actionConn.getResponseCode();
-                if (actionStatus < 400) {
-                    BufferedReader abr = new BufferedReader(new InputStreamReader(actionConn.getInputStream()));
-                    StringBuilder asb = new StringBuilder();
-                    String aline;
-                    while ((aline = abr.readLine()) != null) {
-                        asb.append(aline);
-                    }
-                    abr.close();
-
-                    JSONObject actionResp = new JSONObject(asb.toString());
-                    if (actionResp.has("action") && !actionResp.isNull("action")) {
-                        actionJson = actionResp.getJSONObject("action").toString();
-                    }
-                }
-                actionConn.disconnect();
-            } catch (Exception ignored) {}
-
-            if (actionJson != null) {
-                final String actionFinal = actionJson;
-                runOnUiThread(() -> {
-                    runAiAction(actionFinal);
-                    statusText.setText("Ready");
-                    statusText.setTextColor(0xFF8BC34A);
-                });
+        if (isVisionQuery(message)) {
+            boolean hasCamera = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                    == PackageManager.PERMISSION_GRANTED;
+            if (!hasCamera) {
+                ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.CAMERA}, PERMISSIONS_REQUEST);
+                appendMessage("Camera permission is needed to see. Please allow it and try again.", false);
+                setStatus("Ready", 0xFF8BC34A);
                 return;
             }
+            captureAndAskVision(message);
+            return;
+        }
 
-            String reply;
+        new Thread(() -> {
+            String actionJson = null;
+            String reply = null;
+
             try {
-                URL url = new URL(BACKEND_URL);
-                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestMethod("POST");
-                conn.setRequestProperty("Content-Type", "application/json");
-                conn.setDoOutput(true);
-                conn.setConnectTimeout(45000);
-                conn.setReadTimeout(45000);
-
                 JSONObject body = new JSONObject();
                 body.put("message", message);
 
-                OutputStream os = conn.getOutputStream();
-                os.write(body.toString().getBytes("UTF-8"));
-                os.close();
+                HttpResult result = postJson(ASSIST_URL, body);
+                JSONObject respJson = result.body.isEmpty() ? null : new JSONObject(result.body);
 
-                int statusCode = conn.getResponseCode();
-                BufferedReader br = new BufferedReader(new InputStreamReader(
-                        statusCode >= 400 ? conn.getErrorStream() : conn.getInputStream()));
-
-                StringBuilder sb = new StringBuilder();
-                String line;
-                while ((line = br.readLine()) != null) {
-                    sb.append(line);
-                }
-                br.close();
-
-                if (statusCode >= 400) {
-                    try {
-                        JSONObject respJson = new JSONObject(sb.toString());
-                        reply = extractReply(respJson);
-                    } catch (Exception e) {
-                        reply = "Backend returned error code " + statusCode;
-                    }
-                } else {
-                    JSONObject respJson = new JSONObject(sb.toString());
+                if (result.statusCode >= 400) {
+                    reply = respJson != null
+                            ? extractReply(respJson)
+                            : "Backend returned error code " + result.statusCode;
+                } else if (respJson != null && respJson.has("action") && !respJson.isNull("action")) {
+                    actionJson = respJson.getJSONObject("action").toString();
+                } else if (respJson != null) {
                     reply = extractReply(respJson);
+                } else {
+                    reply = "Sorry, I could not get a reply.";
                 }
-            } catch (java.net.SocketTimeoutException e) {
+            } catch (SocketTimeoutException e) {
                 reply = "The request timed out.";
-            } catch (java.net.UnknownHostException e) {
+            } catch (UnknownHostException e) {
                 reply = "There is no internet connection.";
             } catch (Exception e) {
                 reply = "Error: " + e.getClass().getSimpleName();
             }
 
+            final String finalAction = actionJson;
             final String finalReply = reply;
-            runOnUiThread(() -> {
-                chatMessages.add(new ChatMessage(finalReply, false));
-                chatAdapter.notifyItemInserted(chatMessages.size() - 1);
-                scrollToBottom();
-                statusText.setText("Ready");
-                statusText.setTextColor(0xFF8BC34A);
-            });
 
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (finalAction != null) {
+                    runAiAction(finalAction);
+                } else {
+                    appendMessage(finalReply != null ? finalReply : "Sorry, I could not get a reply.", false);
+                }
+                setStatus("Ready", 0xFF8BC34A);
+            });
         }).start();
+    }
+
+    @SuppressWarnings("deprecation")
+    private void captureAndAskVision(String message) {
+        setStatus("Looking...", 0xFFFFD54F);
+
+        new Thread(() -> {
+            Camera cam = null;
+            SurfaceTexture previewTexture = null;
+
+            try {
+                cam = Camera.open(Camera.CameraInfo.CAMERA_FACING_FRONT);
+                if (cam == null) {
+                    postBotMessage("Could not open front camera.");
+                    return;
+                }
+
+                previewTexture = new SurfaceTexture(10);
+                cam.setPreviewTexture(previewTexture);
+                cam.startPreview();
+
+                // Let auto-exposure settle briefly so the frame isn't pitch black.
+                Thread.sleep(600);
+
+                final SurfaceTexture textureToRelease = previewTexture;
+                cam.takePicture(null, null, (data, camera) -> {
+                    try {
+                        camera.stopPreview();
+                    } catch (Exception ignored) {}
+                    try {
+                        camera.release();
+                    } catch (Exception ignored) {}
+                    try {
+                        textureToRelease.release();
+                    } catch (Exception ignored) {}
+
+                    // Always upload on a background thread (takePicture callback can run on main thread).
+                    uploadVisionFrame(message, data);
+                });
+            } catch (Exception camEx) {
+                if (cam != null) {
+                    try { cam.stopPreview(); } catch (Exception ignored) {}
+                    try { cam.release(); } catch (Exception ignored) {}
+                }
+                if (previewTexture != null) {
+                    try { previewTexture.release(); } catch (Exception ignored) {}
+                }
+                postBotMessage("Camera error: " + camEx.getClass().getSimpleName());
+            }
+        }).start();
+    }
+
+    private void uploadVisionFrame(String message, byte[] data) {
+        new Thread(() -> {
+            String reply;
+            try {
+                if (data == null || data.length == 0) {
+                    postBotMessage("Could not capture an image.");
+                    return;
+                }
+
+                Bitmap rawBitmap = BitmapFactory.decodeByteArray(data, 0, data.length);
+                if (rawBitmap == null) {
+                    postBotMessage("Could not read captured image.");
+                    return;
+                }
+
+                Bitmap bitmap = scaleBitmapIfNeeded(rawBitmap, MAX_VISION_DIMENSION);
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 80, baos);
+
+                if (bitmap != rawBitmap) {
+                    rawBitmap.recycle();
+                }
+                bitmap.recycle();
+
+                String encoded = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+
+                JSONObject imgObj = new JSONObject();
+                imgObj.put("data", "data:image/jpeg;base64," + encoded);
+                imgObj.put("mimeType", "image/jpeg");
+
+                JSONObject vBody = new JSONObject();
+                vBody.put("message", message);
+                vBody.put("image", imgObj);
+
+                HttpResult result = postJson(VISION_URL, vBody);
+                if (result.statusCode >= 400) {
+                    try {
+                        JSONObject errJson = new JSONObject(result.body);
+                        reply = errJson.optString("reply", "Vision error code " + result.statusCode);
+                    } catch (Exception ignored) {
+                        reply = "Vision error code " + result.statusCode;
+                    }
+                } else {
+                    JSONObject vResp = new JSONObject(result.body);
+                    reply = vResp.optString("reply", "I cannot see clearly.");
+                }
+            } catch (SocketTimeoutException e) {
+                reply = "Vision request timed out.";
+            } catch (UnknownHostException e) {
+                reply = "There is no internet connection.";
+            } catch (Exception e) {
+                reply = "Vision error: " + e.getClass().getSimpleName();
+            }
+
+            postBotMessage(reply);
+        }).start();
+    }
+
+    private Bitmap scaleBitmapIfNeeded(Bitmap source, int maxDimension) {
+        int width = source.getWidth();
+        int height = source.getHeight();
+        if (width <= maxDimension && height <= maxDimension) {
+            return source;
+        }
+        float ratio = Math.min((float) maxDimension / width, (float) maxDimension / height);
+        int newWidth = Math.max(1, Math.round(width * ratio));
+        int newHeight = Math.max(1, Math.round(height * ratio));
+        return Bitmap.createScaledBitmap(source, newWidth, newHeight, true);
+    }
+
+    private HttpResult postJson(String urlString, JSONObject body) throws Exception {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(urlString);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(HTTP_TIMEOUT_MS);
+            conn.setReadTimeout(HTTP_TIMEOUT_MS);
+
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+            }
+
+            int statusCode = conn.getResponseCode();
+            InputStream stream = statusCode >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            StringBuilder sb = new StringBuilder();
+
+            if (stream != null) {
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        sb.append(line);
+                    }
+                }
+            }
+
+            return new HttpResult(statusCode, sb.toString());
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
     }
 
     private String extractReply(JSONObject respJson) {
         try {
+            if (!respJson.has("reply") || respJson.isNull("reply")) {
+                return "Sorry, I could not get a reply.";
+            }
             Object replyObj = respJson.get("reply");
             if (replyObj instanceof JSONArray) {
                 JSONArray arr = (JSONArray) replyObj;
@@ -415,14 +483,12 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             String appName = action.optString("app", "");
             String destination = action.optString("destination", "");
 
-            chatMessages.add(new ChatMessage(
+            appendMessage(
                     "⚡ Action: " + type
                             + (contact.isEmpty() ? "" : " → " + contact)
                             + (appName.isEmpty() ? "" : " → " + appName)
                             + (destination.isEmpty() ? "" : " → " + destination),
-                    false));
-            chatAdapter.notifyItemInserted(chatMessages.size() - 1);
-            scrollToBottom();
+                    false);
 
             Intent intent = new Intent(this, VamshiForegroundService.class);
             intent.putExtra("ai_type", type);
@@ -432,21 +498,40 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             intent.putExtra("ai_destination", destination);
             ContextCompat.startForegroundService(this, intent);
         } catch (Exception e) {
-            chatMessages.add(new ChatMessage("Action error: " + e.getClass().getSimpleName(), false));
-            chatAdapter.notifyItemInserted(chatMessages.size() - 1);
-            scrollToBottom();
+            appendMessage("Action error: " + e.getClass().getSimpleName(), false);
+        }
+    }
+
+    private void appendMessage(String text, boolean isUser) {
+        chatMessages.add(new ChatMessage(text, isUser));
+        chatAdapter.notifyItemInserted(chatMessages.size() - 1);
+        scrollToBottom();
+    }
+
+    private void postBotMessage(String text) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            appendMessage(text, false);
+            setStatus("Ready", 0xFF8BC34A);
+        });
+    }
+
+    private void setStatus(String text, int color) {
+        if (statusText != null) {
+            statusText.setText(text);
+            statusText.setTextColor(color);
         }
     }
 
     private void scrollToBottom() {
-        if (chatMessages.size() > 0) {
+        if (!chatMessages.isEmpty()) {
             chatRecyclerView.smoothScrollToPosition(chatMessages.size() - 1);
         }
     }
 
     private void toggleMic() {
         if (micActive) {
-            stopMic();
+            stopMic(true);
             return;
         }
 
@@ -462,50 +547,72 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             return;
         }
 
-        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
-        speechRecognizer.setRecognitionListener(this);
-
-        Intent recognizerIntent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-        recognizerIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-        recognizerIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US");
-
         micActive = true;
-        statusText.setText("Listening...");
-        statusText.setTextColor(0xFF42A5F5);
-        speechRecognizer.startListening(recognizerIntent);
+        sendServiceControl("pause_mic");
+
+        try {
+            if (speechRecognizer != null) {
+                speechRecognizer.destroy();
+                speechRecognizer = null;
+            }
+
+            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
+            speechRecognizer.setRecognitionListener(this);
+
+            Intent recognizerIntent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            recognizerIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            recognizerIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US");
+
+            setStatus("Listening...", 0xFF42A5F5);
+            speechRecognizer.startListening(recognizerIntent);
+        } catch (Exception e) {
+            stopMic(true);
+            Toast.makeText(this, "Could not start mic", Toast.LENGTH_SHORT).show();
+        }
     }
 
-    private void stopMic() {
+    private void stopMic(boolean resetStatus) {
+        boolean wasActive = micActive;
         micActive = false;
+
         if (speechRecognizer != null) {
-            speechRecognizer.destroy();
+            try {
+                speechRecognizer.destroy();
+            } catch (Exception ignored) {}
             speechRecognizer = null;
         }
-        statusText.setText("Ready");
-        statusText.setTextColor(0xFF8BC34A);
+
+        if (wasActive) {
+            sendServiceControl("resume_mic");
+        }
+
+        if (resetStatus) {
+            setStatus("Ready", 0xFF8BC34A);
+        }
     }
 
     @Override
     public void onResults(Bundle results) {
-        ArrayList<String> matches = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+        ArrayList<String> matches = results != null
+                ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                : null;
+
         if (matches == null || matches.isEmpty()) {
-            stopMic();
+            stopMic(true);
             return;
         }
 
         String heard = matches.get(0);
-        chatMessages.add(new ChatMessage(heard, true));
-        chatAdapter.notifyItemInserted(chatMessages.size() - 1);
-        scrollToBottom();
+        stopMic(false);
 
-        statusText.setText("Thinking...");
-        statusText.setTextColor(0xFFFFD54F);
+        appendMessage(heard, true);
+        setStatus("Thinking...", 0xFFFFD54F);
         askBackend(heard);
     }
 
     @Override
     public void onError(int error) {
-        stopMic();
+        stopMic(true);
         Toast.makeText(this, "Mic error: " + error, Toast.LENGTH_SHORT).show();
     }
 
@@ -519,10 +626,7 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
 
     @Override
     protected void onDestroy() {
+        stopMic(false);
         super.onDestroy();
-        if (speechRecognizer != null) {
-            speechRecognizer.destroy();
-            speechRecognizer = null;
-        }
     }
 }
