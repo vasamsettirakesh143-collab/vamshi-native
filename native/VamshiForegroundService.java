@@ -54,6 +54,8 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     private static final String CHANNEL_ID = "vamshi_service_channel";
     private static final int NOTIFICATION_ID = 1001;
     private static final int HTTP_TIMEOUT_MS = 45000;
+    private static final long SPEECH_TIMEOUT_MS = 12000;
+    private static final long LISTEN_WATCHDOG_MS = 20000;
 
     private static final String ASSIST_URL =
             "https://vamshi-backend-y6ja.onrender.com/assist";
@@ -61,6 +63,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     private SpeechRecognizer speechRecognizer;
     private TextToSpeech textToSpeech;
     private AudioManager audioManager;
+    private NotificationManager notificationManager;
     private Handler handler;
     private PowerManager.WakeLock wakeLock;
 
@@ -71,6 +74,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     private boolean restartAfterSpeech = false;
     private String activeUtteranceId = "";
     private String pendingSpeech = null;
+    private String lastNotificationText = "";
 
     private boolean awaitingFollowUp = false;
     private boolean awaitingCallName = false;
@@ -78,14 +82,36 @@ public class VamshiForegroundService extends Service implements RecognitionListe
 
     private final Runnable startListeningRunnable = this::startListening;
 
+    private final Runnable recreateAndListenRunnable = () -> {
+        if (!listeningEnabled || micPausedByUi || isSpeaking) return;
+        initSpeechRecognizer();
+    };
+
+    private final Runnable speechTimeoutRunnable = () -> {
+        if (isSpeaking) {
+            isSpeaking = false;
+            boolean shouldResume = restartAfterSpeech;
+            restartAfterSpeech = false;
+            if (shouldResume && listeningEnabled && !micPausedByUi) {
+                scheduleRecreateAndListen(500);
+            }
+        }
+    };
+
+    private final Runnable listenWatchdogRunnable = () -> {
+        if (listeningEnabled && !micPausedByUi && !isSpeaking && !isMediaOrCallActive()) {
+            initSpeechRecognizer();
+        }
+    };
+
     @Override
     public void onCreate() {
         super.onCreate();
+        notificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         createNotificationChannel();
         handler = new Handler(Looper.getMainLooper());
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
 
-        // Partial wake lock keeps the CPU running when the screen is off.
         PowerManager powerManager =
                 (PowerManager) getSystemService(Context.POWER_SERVICE);
         if (powerManager != null) {
@@ -104,7 +130,10 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                 this, Manifest.permission.RECORD_AUDIO)
                 == PackageManager.PERMISSION_GRANTED;
 
-        Notification notification = buildNotification();
+        String initialStatus = hasMic
+                ? "Listening for \"Vamshi\"..."
+                : "Open app to grant microphone permission";
+        Notification notification = buildNotification(initialStatus);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             int type = hasMic
@@ -115,7 +144,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             startForeground(NOTIFICATION_ID, notification);
         }
 
-        // Ensure TTS is always initialized, even if woken up directly by an action intent.
         if (textToSpeech == null) {
             initTextToSpeech();
         }
@@ -125,19 +153,26 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             String control = intent.getStringExtra("control");
             if ("pause_mic".equals(control)) {
                 micPausedByUi = true;
-                handler.removeCallbacks(startListeningRunnable);
-                cancelRecognizerSafely();
+                clearListeningCallbacks();
+                destroyRecognizerSafely();
+                updateNotification("Paused (using app mic)");
                 return START_STICKY;
             } else if ("resume_mic".equals(control)) {
                 micPausedByUi = false;
-                if (hasMic && !listeningEnabled) {
+                if (hasMic) {
                     listeningEnabled = true;
-                    initSpeechRecognizer();
-                } else if (listeningEnabled && !isSpeaking) {
-                    restartListeningSoon();
+                    if (!isSpeaking) {
+                        scheduleRecreateAndListen(500);
+                    }
                 }
                 return START_STICKY;
             }
+        }
+
+        // Ensure background listening is enabled whenever mic permission is granted.
+        if (hasMic && !listeningEnabled) {
+            listeningEnabled = true;
+            initSpeechRecognizer();
         }
 
         // Handle AI actions forwarded from MainActivity chat.
@@ -153,8 +188,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             return START_STICKY;
         }
 
-        if (hasMic && !listeningEnabled) {
-            listeningEnabled = true;
+        if (hasMic && listeningEnabled && !micPausedByUi && !isSpeaking && speechRecognizer == null) {
             initSpeechRecognizer();
         }
 
@@ -167,41 +201,40 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     }
 
     private void createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && notificationManager != null) {
             NotificationChannel channel = new NotificationChannel(
                     CHANNEL_ID,
                     "Vamshi AI",
                     NotificationManager.IMPORTANCE_LOW);
             channel.setDescription("Keeps Vamshi listening in the background");
-
-            NotificationManager manager = getSystemService(NotificationManager.class);
-            if (manager != null) {
-                manager.createNotificationChannel(channel);
-            }
+            notificationManager.createNotificationChannel(channel);
         }
     }
 
-    private Notification buildNotification() {
+    private Notification buildNotification(String statusText) {
+        lastNotificationText = statusText;
         Intent openAppIntent = new Intent(this, MainActivity.class);
         PendingIntent pendingIntent = PendingIntent.getActivity(
                 this, 0, openAppIntent, PendingIntent.FLAG_IMMUTABLE);
 
         return new NotificationCompat.Builder(this, CHANNEL_ID)
                 .setContentTitle("Vamshi AI")
-                .setContentText("Listening for \"Vamshi\"...")
+                .setContentText(statusText)
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                 .setContentIntent(pendingIntent)
+                .setOnlyAlertOnce(true)
                 .setOngoing(true)
                 .build();
     }
 
-    /*
-     * TextToSpeech with a MALE voice:
-     * 1. Indian English male (en-in-x-ene-...)
-     * 2. US English male (en-us-x-iom / iog / its / iob / irr)
-     * 3. Any English voice not obviously female
-     * 4. Fallback: default US voice with lowered pitch (0.85)
-     */
+    private void updateNotification(String statusText) {
+        if (notificationManager == null || statusText == null) return;
+        if (statusText.equals(lastNotificationText)) return;
+        try {
+            notificationManager.notify(NOTIFICATION_ID, buildNotification(statusText));
+        } catch (Exception ignored) {}
+    }
+
     private void initTextToSpeech() {
         ttsReady = false;
         textToSpeech = new TextToSpeech(this, status -> {
@@ -300,32 +333,57 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         if (!activeUtteranceId.equals(utteranceId)) {
             return;
         }
+        handler.removeCallbacks(speechTimeoutRunnable);
         isSpeaking = false;
         if (restartAfterSpeech) {
             restartAfterSpeech = false;
-            restartListeningSoon();
+            scheduleRecreateAndListen(400);
         }
     }
 
-    private void initSpeechRecognizer() {
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            return;
-        }
-        if (speechRecognizer != null) {
-            try {
-                speechRecognizer.destroy();
-            } catch (Exception ignored) {}
-        }
-        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
-        speechRecognizer.setRecognitionListener(this);
-        startListening();
+    private void clearListeningCallbacks() {
+        handler.removeCallbacks(startListeningRunnable);
+        handler.removeCallbacks(recreateAndListenRunnable);
+        handler.removeCallbacks(listenWatchdogRunnable);
     }
 
-    private void cancelRecognizerSafely() {
+    private void destroyRecognizerSafely() {
         if (speechRecognizer != null) {
             try {
                 speechRecognizer.cancel();
             } catch (Exception ignored) {}
+            try {
+                speechRecognizer.destroy();
+            } catch (Exception ignored) {}
+            speechRecognizer = null;
+        }
+    }
+
+    private void initSpeechRecognizer() {
+        clearListeningCallbacks();
+        destroyRecognizerSafely();
+
+        if (!listeningEnabled || micPausedByUi || isSpeaking) {
+            return;
+        }
+
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            updateNotification("Speech recognition unavailable");
+            return;
+        }
+
+        if (isMediaOrCallActive()) {
+            updateNotification("Paused while media plays");
+            scheduleRecreateAndListen(2000);
+            return;
+        }
+
+        try {
+            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
+            speechRecognizer.setRecognitionListener(this);
+            startListening();
+        } catch (Exception ignored) {
+            scheduleRecreateAndListen(1500);
         }
     }
 
@@ -337,18 +395,23 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             return true;
         }
 
-        int mode = audioManager.getMode();
-        return mode == AudioManager.MODE_IN_CALL
-                || mode == AudioManager.MODE_IN_COMMUNICATION;
+        // Only pause for an active cellular phone call.
+        return audioManager.getMode() == AudioManager.MODE_IN_CALL;
     }
 
     private void startListening() {
-        if (speechRecognizer == null || !listeningEnabled || micPausedByUi || isSpeaking) {
+        if (!listeningEnabled || micPausedByUi || isSpeaking) {
             return;
         }
 
         if (isMediaOrCallActive()) {
+            updateNotification("Paused while media plays");
             scheduleListening(2000);
+            return;
+        }
+
+        if (speechRecognizer == null) {
+            initSpeechRecognizer();
             return;
         }
 
@@ -371,16 +434,26 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                     "android.speech.extra.SPEECH_INPUT_MINIMUM_LENGTH_MILLIS",
                     3000);
 
+            updateNotification("Listening for \"Vamshi\"...");
+            handler.removeCallbacks(listenWatchdogRunnable);
+            handler.postDelayed(listenWatchdogRunnable, LISTEN_WATCHDOG_MS);
+
             speechRecognizer.startListening(recognizerIntent);
         } catch (Exception ignored) {
-            scheduleListening(1500);
+            scheduleRecreateAndListen(1500);
         }
     }
 
     private void scheduleListening(long delayMillis) {
-        if (!listeningEnabled || micPausedByUi) return;
+        if (!listeningEnabled || micPausedByUi || isSpeaking) return;
         handler.removeCallbacks(startListeningRunnable);
         handler.postDelayed(startListeningRunnable, delayMillis);
+    }
+
+    private void scheduleRecreateAndListen(long delayMillis) {
+        if (!listeningEnabled || micPausedByUi || isSpeaking) return;
+        clearListeningCallbacks();
+        handler.postDelayed(recreateAndListenRunnable, delayMillis);
     }
 
     private void restartListeningSoon() {
@@ -389,6 +462,8 @@ public class VamshiForegroundService extends Service implements RecognitionListe
 
     @Override
     public void onResults(Bundle results) {
+        handler.removeCallbacks(listenWatchdogRunnable);
+
         ArrayList<String> matches = results != null
                 ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 : null;
@@ -398,30 +473,45 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             return;
         }
 
-        String heard = matches.get(0).toLowerCase(Locale.US).trim();
+        String primary = matches.get(0).toLowerCase(Locale.US).trim();
 
         if (awaitingWhatsAppName) {
             awaitingWhatsAppName = false;
-            handleWhatsAppCommand("send whatsapp to " + heard);
+            handleWhatsAppCommand("send whatsapp to " + primary);
             return;
         }
 
         if (awaitingCallName) {
             awaitingCallName = false;
-            handleCallCommand(heard);
+            handleCallCommand(primary);
             return;
         }
 
         if (awaitingFollowUp) {
             awaitingFollowUp = false;
-            handleCommand(heard);
+            handleCommand(primary);
             return;
         }
 
-        if (heard.contains("vamshi")) {
-            String command = heard
+        // Check all STT alternatives for "vamshi" (including common transcriptions "vamsi"/"wamsi").
+        String wakeHeard = null;
+        for (String candidate : matches) {
+            if (candidate == null) continue;
+            String lower = candidate.toLowerCase(Locale.US).trim();
+            if (lower.contains("vamshi") || lower.contains("vamsi") || lower.contains("wamsi")) {
+                wakeHeard = lower;
+                break;
+            }
+        }
+
+        if (wakeHeard != null) {
+            String command = wakeHeard
                     .replace("hey vamshi", "")
+                    .replace("hey vamsi", "")
+                    .replace("hey wamsi", "")
                     .replace("vamshi", "")
+                    .replace("vamsi", "")
+                    .replace("wamsi", "")
                     .trim();
             handleCommand(command);
             return;
@@ -451,13 +541,11 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             return;
         }
 
-        // WhatsApp commands first so "open whatsapp chat with amma" isn't caught by "open ".
         if (command.contains("whatsapp")) {
             handleWhatsAppCommand(command);
             return;
         }
 
-        // "open maps and navigate to <destination>"
         if (command.startsWith("open maps") && command.contains("navigate to")) {
             String destination = command.substring(
                     command.indexOf("navigate to") + "navigate to".length()).trim();
@@ -469,7 +557,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             return;
         }
 
-        // "open youtube and search for <query>"
         if (command.startsWith("open youtube") && command.contains("search for")) {
             String query = command.substring(
                     command.indexOf("search for") + "search for".length()).trim();
@@ -481,7 +568,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             return;
         }
 
-        // Call commands.
         if (command.startsWith("call ")) {
             handleCallCommand(command.substring(5).trim());
             return;
@@ -492,13 +578,11 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             return;
         }
 
-        // Open app commands.
         if (command.startsWith("open ")) {
             openAnyApp(command.substring(5).trim());
             return;
         }
 
-        // Time.
         if (command.equals("time") || command.contains("what time")
                 || command.contains("the time")) {
             String time = DateFormat.getTimeInstance(DateFormat.SHORT).format(new Date());
@@ -506,7 +590,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             return;
         }
 
-        // Date (avoid hijacking normal sentences like "what's the weather today").
         if (command.equals("date") || command.equals("today")
                 || command.contains("today's date") || command.contains("todays date")
                 || command.contains("what date") || command.contains("what day is today")
@@ -516,7 +599,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             return;
         }
 
-        // Greetings.
         if (command.equals("hi") || command.equals("hello") || command.equals("hey")
                 || command.startsWith("hi ") || command.startsWith("hello ")
                 || command.startsWith("hey ")) {
@@ -524,13 +606,11 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             return;
         }
 
-        // Debug command.
         if (command.equals("debug screen") || command.equals("debug youtube")) {
             speak(VamshiAccessibilityService.debugCurrentScreen());
             return;
         }
 
-        // Anything else -> AI brain.
         askAINative(command);
     }
 
@@ -554,7 +634,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         String message = null;
         boolean openChatOnly = false;
 
-        // Pattern 1: "send whatsapp [message] to <contact> saying/telling/that <message>"
         Matcher m = Pattern.compile(
                 "send\\s+whatsapp(?:\\s+message)?\\s+to\\s+(.+?)\\s+(?:saying|telling|that)\\s+(.+)")
                 .matcher(text);
@@ -563,7 +642,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             message = m.group(2).trim();
         }
 
-        // Pattern 2: "send whatsapp to <contact> <message>"
         if (contactName == null) {
             m = Pattern.compile("send\\s+whatsapp(?:\\s+message)?\\s+to\\s+(.+)").matcher(text);
             if (m.find()) {
@@ -582,7 +660,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             }
         }
 
-        // Pattern 3: "tell <contact> on whatsapp [that] <message>"
         if (contactName == null) {
             m = Pattern.compile("tell\\s+(.+?)\\s+on\\s+whatsapp\\s+(?:that\\s+)?(.+)").matcher(text);
             if (m.find()) {
@@ -591,7 +668,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             }
         }
 
-        // Pattern 4: "whatsapp <contact> saying/that <message>"
         if (contactName == null) {
             m = Pattern.compile("^whatsapp\\s+(.+?)\\s+(?:saying|that)\\s+(.+)").matcher(text);
             if (m.find()) {
@@ -600,7 +676,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             }
         }
 
-        // Pattern 5: "open whatsapp chat with <contact>"
         if (contactName == null) {
             m = Pattern.compile("(?:open|start)\\s+whatsapp\\s+chat\\s+with\\s+(.+)").matcher(text);
             if (m.find()) {
@@ -610,7 +685,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             }
         }
 
-        // Pattern 6: "whatsapp <contact>"
         if (contactName == null) {
             m = Pattern.compile("^whatsapp\\s+(.+)$").matcher(text);
             if (m.find()) {
@@ -667,7 +741,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
 
             String encodedText = Uri.encode(message);
 
-            // Attempt 1: wa.me pinned to WhatsApp.
             try {
                 Intent intent = new Intent(Intent.ACTION_VIEW);
                 intent.setData(Uri.parse("https://wa.me/" + digits + "?text=" + encodedText));
@@ -678,7 +751,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                 return;
             } catch (Exception ignored) {}
 
-            // Attempt 2: wa.me unpinned.
             try {
                 Intent intent = new Intent(Intent.ACTION_VIEW);
                 intent.setData(Uri.parse("https://wa.me/" + digits + "?text=" + encodedText));
@@ -688,7 +760,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                 return;
             } catch (Exception ignored) {}
 
-            // Attempt 3: whatsapp:// deep link.
             try {
                 Intent intent = new Intent(Intent.ACTION_VIEW);
                 intent.setData(Uri.parse("whatsapp://send?phone=" + digits + "&text=" + encodedText));
@@ -801,10 +872,9 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         }
     }
 
-    /*
-     * Single fast call to backend /assist: returns either an action or a chat reply.
-     */
     private void askAINative(String message) {
+        updateNotification("Thinking...");
+
         new Thread(() -> {
             String actionJson = null;
             String reply = null;
@@ -959,13 +1029,12 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             return;
         }
 
-        // Stop active mic so Vamshi never hears its own voice.
-        handler.removeCallbacks(startListeningRunnable);
-        cancelRecognizerSafely();
+        clearListeningCallbacks();
+        destroyRecognizerSafely();
 
         if (textToSpeech == null || !ttsReady) {
             pendingSpeech = text;
-            if (resumeListeningAfter) restartListeningSoon();
+            if (resumeListeningAfter) scheduleRecreateAndListen(500);
             return;
         }
 
@@ -973,6 +1042,11 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         activeUtteranceId = utteranceId;
         isSpeaking = true;
         restartAfterSpeech = resumeListeningAfter;
+        updateNotification("Speaking...");
+
+        // Safety timeout in case the TTS engine never invokes onDone().
+        handler.removeCallbacks(speechTimeoutRunnable);
+        handler.postDelayed(speechTimeoutRunnable, SPEECH_TIMEOUT_MS);
 
         int result = textToSpeech.speak(
                 text,
@@ -981,21 +1055,37 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                 utteranceId);
 
         if (result != TextToSpeech.SUCCESS) {
+            handler.removeCallbacks(speechTimeoutRunnable);
             isSpeaking = false;
             restartAfterSpeech = false;
-            if (resumeListeningAfter) restartListeningSoon();
+            if (resumeListeningAfter) scheduleRecreateAndListen(500);
         }
     }
 
     @Override
     public void onError(int error) {
-        if (!micPausedByUi && !isSpeaking) {
+        handler.removeCallbacks(listenWatchdogRunnable);
+        if (!listeningEnabled || micPausedByUi || isSpeaking) {
+            return;
+        }
+
+        // Destroy and recreate on recognizer/audio/busy errors so it never gets stuck.
+        if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                || error == SpeechRecognizer.ERROR_CLIENT
+                || error == SpeechRecognizer.ERROR_AUDIO
+                || error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+            scheduleRecreateAndListen(1200);
+        } else {
             restartListeningSoon();
         }
     }
 
+    @Override
+    public void onBeginningOfSpeech() {
+        handler.removeCallbacks(listenWatchdogRunnable);
+    }
+
     @Override public void onReadyForSpeech(Bundle params) {}
-    @Override public void onBeginningOfSpeech() {}
     @Override public void onRmsChanged(float rmsdB) {}
     @Override public void onBufferReceived(byte[] buffer) {}
     @Override public void onEndOfSpeech() {}
@@ -1007,9 +1097,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         try {
             Intent restartIntent = new Intent(this, VamshiForegroundService.class);
             ContextCompat.startForegroundService(this, restartIntent);
-        } catch (Exception ignored) {
-            // Android 12+ may restrict background FGS restart when swiped away.
-        }
+        } catch (Exception ignored) {}
         super.onTaskRemoved(rootIntent);
     }
 
@@ -1024,12 +1112,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             wakeLock = null;
         }
 
-        if (speechRecognizer != null) {
-            try {
-                speechRecognizer.destroy();
-            } catch (Exception ignored) {}
-            speechRecognizer = null;
-        }
+        destroyRecognizerSafely();
 
         if (textToSpeech != null) {
             try {
