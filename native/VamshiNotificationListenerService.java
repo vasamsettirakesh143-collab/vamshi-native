@@ -1,25 +1,41 @@
 package com.vamshi.ai;
 
 import android.app.Notification;
+import android.content.Context;
+import android.content.pm.PackageManager;
+import android.media.AudioManager;
 import android.os.Bundle;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 import android.speech.tts.TextToSpeech;
 
 import java.util.Locale;
+import java.util.regex.Pattern;
 
 public class VamshiNotificationListenerService extends NotificationListenerService {
 
+    private static final long DEDUP_WINDOW_MS = 4000;
+
+    private static final Pattern SENSITIVE_PATTERN = Pattern.compile(
+            "\\b(otp|one[-\\s]?time\\s+password|verification\\s+code|security\\s+code"
+                    + "|login\\s+code|auth\\s+code|passcode|cvv|mpin|upi\\s+pin"
+                    + "|do\\s+not\\s+share)\\b",
+            Pattern.CASE_INSENSITIVE);
+
     private TextToSpeech textToSpeech;
+    private AudioManager audioManager;
+    private boolean ttsReady = false;
     private String lastSpokenKey = "";
     private long lastSpokenTime = 0;
 
     @Override
     public void onCreate() {
         super.onCreate();
+        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         textToSpeech = new TextToSpeech(this, status -> {
             if (status == TextToSpeech.SUCCESS && textToSpeech != null) {
                 textToSpeech.setLanguage(Locale.US);
+                ttsReady = true;
             }
         });
     }
@@ -28,11 +44,27 @@ public class VamshiNotificationListenerService extends NotificationListenerServi
     public void onNotificationPosted(StatusBarNotification sbn) {
         if (sbn == null) return;
 
-        // Don't read our own "Listening for Vamshi..." notification.
+        // Ignore our own "Listening for Vamshi..." notification.
         if (getPackageName().equals(sbn.getPackageName())) return;
+
+        // Ignore ongoing notifications (downloads, music bars, timers, system monitors).
+        if (sbn.isOngoing()) return;
+
+        // Don't talk over active phone/VoIP calls.
+        if (isInCall()) return;
 
         Notification notification = sbn.getNotification();
         if (notification == null) return;
+
+        // Ignore group summaries (e.g. "5 new messages") that duplicate individual alerts.
+        if ((notification.flags & Notification.FLAG_GROUP_SUMMARY) != 0) return;
+
+        // Ignore media controls, progress bars, and low-level system status alerts.
+        if (Notification.CATEGORY_TRANSPORT.equals(notification.category)
+                || Notification.CATEGORY_PROGRESS.equals(notification.category)
+                || Notification.CATEGORY_SYSTEM.equals(notification.category)) {
+            return;
+        }
 
         Bundle extras = notification.extras;
         if (extras == null) return;
@@ -40,38 +72,51 @@ public class VamshiNotificationListenerService extends NotificationListenerServi
         CharSequence titleChars = extras.getCharSequence(Notification.EXTRA_TITLE);
         CharSequence textChars = extras.getCharSequence(Notification.EXTRA_TEXT);
 
-        String title = titleChars != null ? titleChars.toString() : "";
-        String text = textChars != null ? textChars.toString() : "";
+        String title = titleChars != null ? titleChars.toString().trim() : "";
+        String text = textChars != null ? textChars.toString().trim() : "";
 
         if (title.isEmpty() && text.isEmpty()) return;
 
-        // Skip if this exact same notification content was just spoken
-        // in the last few seconds (Android often re-fires the same
-        // notification once it finishes loading its icon/state).
+        // Skip duplicate re-fires within 4 seconds.
         String key = sbn.getPackageName() + "|" + title + "|" + text;
         long now = System.currentTimeMillis();
-
-        if (key.equals(lastSpokenKey) && (now - lastSpokenTime) < 4000) {
+        if (key.equals(lastSpokenKey) && (now - lastSpokenTime) < DEDUP_WINDOW_MS) {
             return;
         }
-
         lastSpokenKey = key;
         lastSpokenTime = now;
 
         String appLabel = getAppLabel(sbn.getPackageName());
+        String combined = title + " " + text;
 
-        String toSpeak = "Notification from " + appLabel;
-        if (!title.isEmpty()) toSpeak += ": " + title;
-        if (!text.isEmpty()) toSpeak += ". " + text;
-
-        if (textToSpeech != null) {
-            textToSpeech.speak(toSpeak, TextToSpeech.QUEUE_ADD, null, "vamshi_notification");
+        String toSpeak;
+        if (SENSITIVE_PATTERN.matcher(combined).find()) {
+            toSpeak = "Sensitive notification from " + appLabel + ". Content hidden.";
+        } else {
+            toSpeak = "Notification from " + appLabel;
+            if (!title.isEmpty()) toSpeak += ": " + title;
+            if (!text.isEmpty()) toSpeak += ". " + text;
         }
+
+        if (textToSpeech != null && ttsReady) {
+            textToSpeech.speak(
+                    toSpeak,
+                    TextToSpeech.QUEUE_ADD,
+                    null,
+                    "vamshi_notif_" + now);
+        }
+    }
+
+    private boolean isInCall() {
+        if (audioManager == null) return false;
+        int mode = audioManager.getMode();
+        return mode == AudioManager.MODE_IN_CALL
+                || mode == AudioManager.MODE_IN_COMMUNICATION;
     }
 
     private String getAppLabel(String packageName) {
         try {
-            android.content.pm.PackageManager pm = getPackageManager();
+            PackageManager pm = getPackageManager();
             return pm.getApplicationLabel(pm.getApplicationInfo(packageName, 0)).toString();
         } catch (Exception e) {
             return packageName;
@@ -80,9 +125,13 @@ public class VamshiNotificationListenerService extends NotificationListenerServi
 
     @Override
     public void onDestroy() {
-        super.onDestroy();
+        ttsReady = false;
         if (textToSpeech != null) {
-            textToSpeech.shutdown();
+            try {
+                textToSpeech.shutdown();
+            } catch (Exception ignored) {}
+            textToSpeech = null;
         }
+        super.onDestroy();
     }
 }
