@@ -52,6 +52,8 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             "https://vamshi-backend-y6ja.onrender.com/assist";
     private static final String VISION_URL =
             "https://vamshi-backend-y6ja.onrender.com/vision";
+    private static final String HISTORY_URL =
+            "https://vamshi-backend-y6ja.onrender.com/history?limit=50";
 
     private static final int PERMISSIONS_REQUEST = 100;
     private static final int HTTP_TIMEOUT_MS = 45000;
@@ -119,6 +121,7 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             startBackgroundService();
             checkAccessibilityPrompt();
             requestIgnoreBatteryOptimization();
+            loadChatHistory();
 
         } catch (Throwable e) {
             android.widget.LinearLayout root = new android.widget.LinearLayout(this);
@@ -133,6 +136,74 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
                     android.view.ViewGroup.LayoutParams.MATCH_PARENT));
             root.addView(errorView);
         }
+    }
+
+    private void loadChatHistory() {
+        setStatus("Syncing memory...", 0xFFFFD54F);
+
+        new Thread(() -> {
+            ArrayList<ChatMessage> loaded = new ArrayList<>();
+            HttpURLConnection conn = null;
+
+            try {
+                URL url = new URL(HISTORY_URL);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(HTTP_TIMEOUT_MS);
+                conn.setReadTimeout(HTTP_TIMEOUT_MS);
+
+                int statusCode = conn.getResponseCode();
+                if (statusCode < 400) {
+                    InputStream stream = conn.getInputStream();
+                    if (stream != null) {
+                        StringBuilder sb = new StringBuilder();
+                        try (BufferedReader br = new BufferedReader(
+                                new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                            String line;
+                            while ((line = br.readLine()) != null) {
+                                sb.append(line);
+                            }
+                        }
+                        JSONObject json = new JSONObject(sb.toString());
+                        JSONArray arr = json.optJSONArray("messages");
+                        if (arr != null) {
+                            for (int i = 0; i < arr.length(); i++) {
+                                JSONObject item = arr.optJSONObject(i);
+                                if (item == null) continue;
+                                String role = item.optString("role", "user");
+                                String content = item.optString("content", "").trim();
+                                if (!content.isEmpty()) {
+                                    loaded.add(new ChatMessage(content, "user".equals(role)));
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+                // Offline or backend waking up — fail silently.
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+
+                if (!loaded.isEmpty()) {
+                    boolean wasEmpty = chatMessages.isEmpty();
+                    chatMessages.addAll(0, loaded);
+                    chatAdapter.notifyDataSetChanged();
+                    if (wasEmpty) {
+                        chatRecyclerView.scrollToPosition(chatMessages.size() - 1);
+                    }
+                }
+
+                if (statusText != null && "Syncing memory...".equals(statusText.getText().toString())) {
+                    setStatus("😈 Vamshi AI", 0xFFFF1744);
+                }
+            });
+        }).start();
     }
 
     private void startBackgroundService() {
@@ -311,7 +382,6 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
                 cam.setPreviewTexture(previewTexture);
                 cam.startPreview();
 
-                // Let auto-exposure settle briefly so the frame isn't pitch black.
                 Thread.sleep(600);
 
                 final SurfaceTexture textureToRelease = previewTexture;
@@ -326,7 +396,6 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
                         textureToRelease.release();
                     } catch (Exception ignored) {}
 
-                    // Always upload on a background thread (takePicture callback can run on main thread).
                     uploadVisionFrame(message, data);
                 });
             } catch (Exception camEx) {
