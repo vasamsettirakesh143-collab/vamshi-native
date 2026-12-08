@@ -59,6 +59,8 @@ public class VamshiForegroundService extends Service implements RecognitionListe
 
     private static final String ASSIST_URL =
             "https://vamshi-backend-y6ja.onrender.com/assist";
+    private static final String CHAT_URL =
+            "https://vamshi-backend-y6ja.onrender.com/chat";
 
     private SpeechRecognizer speechRecognizer;
     private TextToSpeech textToSpeech;
@@ -611,6 +613,11 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             return;
         }
 
+        if (isScreenQuery(command)) {
+            handleScreenQuery(command);
+            return;
+        }
+
         askAINative(command);
     }
 
@@ -872,16 +879,69 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         }
     }
 
+    private boolean isScreenQuery(String command) {
+        return command.contains("on my screen")
+                || command.contains("on this screen")
+                || command.contains("on the screen")
+                || command.contains("read my screen")
+                || command.contains("read this screen")
+                || command.contains("read the screen")
+                || command.contains("summarize screen")
+                || command.contains("summarize my screen")
+                || command.contains("summarize this screen")
+                || command.contains("summarize the screen")
+                || command.contains("summary of this screen")
+                || command.contains("explain my screen")
+                || command.contains("explain this screen")
+                || command.contains("describe my screen")
+                || command.contains("describe this screen")
+                || command.contains("check my screen")
+                || command.contains("look at my screen")
+                || command.contains("see my screen")
+                || command.contains("reply to this message")
+                || command.contains("what should i reply")
+                || command.contains("suggest a reply");
+    }
+
+    private void handleScreenQuery(String command) {
+        if (!VamshiAccessibilityService.isRunning()) {
+            speak("Please enable the Vamshi accessibility service first.");
+            return;
+        }
+
+        String screenText = VamshiAccessibilityService.debugCurrentScreen();
+        if (screenText == null
+                || screenText.trim().isEmpty()
+                || screenText.startsWith("Accessibility service is not running")
+                || screenText.startsWith("I cannot read the current screen")
+                || screenText.startsWith("No readable elements found")) {
+            speak("I cannot read anything on the current screen.");
+            return;
+        }
+
+        String prompt = "The user asked about their Android phone screen: \""
+                + command
+                + "\".\nHere is the visible text captured from the screen:\n"
+                + screenText
+                + "\n\nAnswer briefly and naturally in 2 to 4 spoken sentences with no markdown or bullet points.";
+
+        updateNotification("Reading screen...");
+        askBackend(CHAT_URL, prompt, false);
+    }
+
     private void askAINative(String message) {
         updateNotification("Thinking...");
+        askBackend(ASSIST_URL, message, true);
+    }
 
+    private void askBackend(String endpointUrl, String message, boolean allowActions) {
         new Thread(() -> {
             String actionJson = null;
             String reply = null;
             HttpURLConnection conn = null;
 
             try {
-                URL url = new URL(ASSIST_URL);
+                URL url = new URL(endpointUrl);
                 conn = (HttpURLConnection) url.openConnection();
                 conn.setRequestMethod("POST");
                 conn.setRequestProperty("Content-Type", "application/json");
@@ -917,7 +977,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                     reply = "Backend returned error code " + statusCode;
                 } else if (!rawBody.isEmpty()) {
                     JSONObject respJson = new JSONObject(rawBody);
-                    if (respJson.has("action") && !respJson.isNull("action")) {
+                    if (allowActions && respJson.has("action") && !respJson.isNull("action")) {
                         actionJson = respJson.getJSONObject("action").toString();
                     } else {
                         reply = extractReply(respJson);
@@ -982,156 +1042,3 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             executeAction(
                     action.optString("type", ""),
                     action.optString("contact", ""),
-                    action.optString("message", ""),
-                    action.optString("app", ""),
-                    action.optString("destination", ""));
-        } catch (Exception e) {
-            speak("Action error: " + e.getClass().getSimpleName());
-        }
-    }
-
-    private void executeAction(
-            String type,
-            String contact,
-            String msg,
-            String appName,
-            String destination) {
-        switch (type) {
-            case "whatsapp":
-                if (msg.isEmpty()) {
-                    openWhatsAppChat(contact);
-                } else {
-                    sendWhatsAppToContact(contact, msg);
-                }
-                break;
-            case "call":
-                handleCallCommand(contact);
-                break;
-            case "open_app":
-                openAnyApp(appName);
-                break;
-            case "navigate":
-                navigateWithMaps(destination);
-                break;
-            default:
-                speak("Sorry, I could not perform that action.");
-                break;
-        }
-    }
-
-    private void speak(String text) {
-        speak(text, listeningEnabled);
-    }
-
-    private void speak(String text, boolean resumeListeningAfter) {
-        if (text == null || text.trim().isEmpty()) {
-            if (resumeListeningAfter) restartListeningSoon();
-            return;
-        }
-
-        clearListeningCallbacks();
-        destroyRecognizerSafely();
-
-        if (textToSpeech == null || !ttsReady) {
-            pendingSpeech = text;
-            if (resumeListeningAfter) scheduleRecreateAndListen(500);
-            return;
-        }
-
-        String utteranceId = "vamshi_utterance_" + System.currentTimeMillis();
-        activeUtteranceId = utteranceId;
-        isSpeaking = true;
-        restartAfterSpeech = resumeListeningAfter;
-        updateNotification("Speaking...");
-
-        // Safety timeout in case the TTS engine never invokes onDone().
-        handler.removeCallbacks(speechTimeoutRunnable);
-        handler.postDelayed(speechTimeoutRunnable, SPEECH_TIMEOUT_MS);
-
-        int result = textToSpeech.speak(
-                text,
-                TextToSpeech.QUEUE_FLUSH,
-                null,
-                utteranceId);
-
-        if (result != TextToSpeech.SUCCESS) {
-            handler.removeCallbacks(speechTimeoutRunnable);
-            isSpeaking = false;
-            restartAfterSpeech = false;
-            if (resumeListeningAfter) scheduleRecreateAndListen(500);
-        }
-    }
-
-    @Override
-    public void onError(int error) {
-        handler.removeCallbacks(listenWatchdogRunnable);
-        if (!listeningEnabled || micPausedByUi || isSpeaking) {
-            return;
-        }
-
-        // Destroy and recreate on recognizer/audio/busy errors so it never gets stuck.
-        if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
-                || error == SpeechRecognizer.ERROR_CLIENT
-                || error == SpeechRecognizer.ERROR_AUDIO
-                || error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
-            scheduleRecreateAndListen(1200);
-        } else {
-            restartListeningSoon();
-        }
-    }
-
-    @Override
-    public void onBeginningOfSpeech() {
-        handler.removeCallbacks(listenWatchdogRunnable);
-    }
-
-    @Override public void onReadyForSpeech(Bundle params) {}
-    @Override public void onRmsChanged(float rmsdB) {}
-    @Override public void onBufferReceived(byte[] buffer) {}
-    @Override public void onEndOfSpeech() {}
-    @Override public void onPartialResults(Bundle partialResults) {}
-    @Override public void onEvent(int eventType, Bundle params) {}
-
-    @Override
-    public void onTaskRemoved(Intent rootIntent) {
-        try {
-            Intent restartIntent = new Intent(this, VamshiForegroundService.class);
-            ContextCompat.startForegroundService(this, restartIntent);
-        } catch (Exception ignored) {}
-        super.onTaskRemoved(rootIntent);
-    }
-
-    @Override
-    public void onDestroy() {
-        if (handler != null) {
-            handler.removeCallbacksAndMessages(null);
-        }
-
-        if (wakeLock != null && wakeLock.isHeld()) {
-            wakeLock.release();
-            wakeLock = null;
-        }
-
-        destroyRecognizerSafely();
-
-        if (textToSpeech != null) {
-            try {
-                textToSpeech.shutdown();
-            } catch (Exception ignored) {}
-            textToSpeech = null;
-        }
-
-        try {
-            Intent restartIntent = new Intent(this, VamshiForegroundService.class);
-            ContextCompat.startForegroundService(this, restartIntent);
-        } catch (Exception ignored) {}
-
-        super.onDestroy();
-    }
-
-    @Nullable
-    @Override
-    public IBinder onBind(Intent intent) {
-        return null;
-    }
-}
