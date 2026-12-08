@@ -1042,3 +1042,156 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             executeAction(
                     action.optString("type", ""),
                     action.optString("contact", ""),
+action.optString("message", ""),
+                    action.optString("app", ""),
+                    action.optString("destination", ""));
+        } catch (Exception e) {
+            speak("Action error: " + e.getClass().getSimpleName());
+        }
+    }
+
+    private void executeAction(
+            String type,
+            String contact,
+            String msg,
+            String appName,
+            String destination) {
+        switch (type) {
+            case "whatsapp":
+                if (msg.isEmpty()) {
+                    openWhatsAppChat(contact);
+                } else {
+                    sendWhatsAppToContact(contact, msg);
+                }
+                break;
+            case "call":
+                handleCallCommand(contact);
+                break;
+            case "open_app":
+                openAnyApp(appName);
+                break;
+            case "navigate":
+                navigateWithMaps(destination);
+                break;
+            default:
+                speak("Sorry, I could not perform that action.");
+                break;
+        }
+    }
+
+    private void speak(String text) {
+        speak(text, listeningEnabled);
+    }
+
+    private void speak(String text, boolean resumeListeningAfter) {
+        if (text == null || text.trim().isEmpty()) {
+            if (resumeListeningAfter) restartListeningSoon();
+            return;
+        }
+
+        clearListeningCallbacks();
+        destroyRecognizerSafely();
+
+        if (textToSpeech == null || !ttsReady) {
+            pendingSpeech = text;
+            if (resumeListeningAfter) scheduleRecreateAndListen(500);
+            return;
+        }
+
+        String utteranceId = "vamshi_utterance_" + System.currentTimeMillis();
+        activeUtteranceId = utteranceId;
+        isSpeaking = true;
+        restartAfterSpeech = resumeListeningAfter;
+        updateNotification("Speaking...");
+
+        // Safety timeout in case the TTS engine never invokes onDone().
+        handler.removeCallbacks(speechTimeoutRunnable);
+        handler.postDelayed(speechTimeoutRunnable, SPEECH_TIMEOUT_MS);
+
+        int result = textToSpeech.speak(
+                text,
+                TextToSpeech.QUEUE_FLUSH,
+                null,
+                utteranceId);
+
+        if (result != TextToSpeech.SUCCESS) {
+            handler.removeCallbacks(speechTimeoutRunnable);
+            isSpeaking = false;
+            restartAfterSpeech = false;
+            if (resumeListeningAfter) scheduleRecreateAndListen(500);
+        }
+    }
+
+    @Override
+    public void onError(int error) {
+        handler.removeCallbacks(listenWatchdogRunnable);
+        if (!listeningEnabled || micPausedByUi || isSpeaking) {
+            return;
+        }
+
+        // Destroy and recreate on recognizer/audio/busy errors so it never gets stuck.
+        if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                || error == SpeechRecognizer.ERROR_CLIENT
+                || error == SpeechRecognizer.ERROR_AUDIO
+                || error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+            scheduleRecreateAndListen(1200);
+        } else {
+            restartListeningSoon();
+        }
+    }
+
+    @Override
+    public void onBeginningOfSpeech() {
+        handler.removeCallbacks(listenWatchdogRunnable);
+    }
+
+    @Override public void onReadyForSpeech(Bundle params) {}
+    @Override public void onRmsChanged(float rmsdB) {}
+    @Override public void onBufferReceived(byte[] buffer) {}
+    @Override public void onEndOfSpeech() {}
+    @Override public void onPartialResults(Bundle partialResults) {}
+    @Override public void onEvent(int eventType, Bundle params) {}
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        try {
+            Intent restartIntent = new Intent(this, VamshiForegroundService.class);
+            ContextCompat.startForegroundService(this, restartIntent);
+        } catch (Exception ignored) {}
+        super.onTaskRemoved(rootIntent);
+    }
+
+    @Override
+    public void onDestroy() {
+        if (handler != null) {
+            handler.removeCallbacksAndMessages(null);
+        }
+
+        if (wakeLock != null && wakeLock.isHeld()) {
+            wakeLock.release();
+            wakeLock = null;
+        }
+
+        destroyRecognizerSafely();
+
+        if (textToSpeech != null) {
+            try {
+                textToSpeech.shutdown();
+            } catch (Exception ignored) {}
+            textToSpeech = null;
+        }
+
+        try {
+            Intent restartIntent = new Intent(this, VamshiForegroundService.class);
+            ContextCompat.startForegroundService(this, restartIntent);
+        } catch (Exception ignored) {}
+
+        super.onDestroy();
+    }
+
+    @Nullable
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+}
