@@ -773,3 +773,4 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
         stopMic(false);
         super.onDestroy();
     }
+}
