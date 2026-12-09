@@ -41,9 +41,7 @@ import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
-import java.text.DateFormat;
 import java.util.ArrayList;
-import java.util.Date;
 import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Matcher;
@@ -90,6 +88,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     private boolean awaitingWhatsAppName = false;
     private boolean inConversationMode = false;
     private boolean keepConversationAfterSpeech = false;
+    private String lastVoiceCommand = "";
 
     private final Runnable startListeningRunnable = this::startListening;
 
@@ -583,6 +582,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     private void restartListeningSoon() {
         scheduleListening(500);
     }
+
     @Override
     public void onResults(Bundle results) {
         handler.removeCallbacks(listenWatchdogRunnable);
@@ -670,74 +670,14 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     }
 
     private void handleCommand(String command) {
+        if (command == null) {
+            command = "";
+        }
+        command = command.trim();
+
         if (command.isEmpty()) {
             awaitingFollowUp = true;
             speak("Yes, sir?", listeningEnabled, true);
-            return;
-        }
-
-        if (command.contains("whatsapp")) {
-            handleWhatsAppCommand(command);
-            return;
-        }
-
-        if (command.startsWith("open maps") && command.contains("navigate to")) {
-            String destination = command.substring(
-                    command.indexOf("navigate to") + "navigate to".length()).trim();
-            if (destination.isEmpty()) {
-                speak("Where would you like to navigate?");
-                return;
-            }
-            navigateWithMaps(destination);
-            return;
-        }
-
-        if (command.startsWith("open youtube") && command.contains("search for")) {
-            String query = command.substring(
-                    command.indexOf("search for") + "search for".length()).trim();
-            if (query.isEmpty()) {
-                speak("What would you like to search for on YouTube?");
-                return;
-            }
-            searchYouTube(query);
-            return;
-        }
-
-        if (command.startsWith("call ")) {
-            handleCallCommand(command.substring(5).trim());
-            return;
-        }
-
-        if (command.equals("call")) {
-            handleCallCommand("");
-            return;
-        }
-
-        if (command.startsWith("open ")) {
-            openAnyApp(command.substring(5).trim());
-            return;
-        }
-
-        if (command.equals("time") || command.contains("what time")
-                || command.contains("the time")) {
-            String time = DateFormat.getTimeInstance(DateFormat.SHORT).format(new Date());
-            speak("It is " + time + ", sir.", listeningEnabled, true);
-            return;
-        }
-
-        if (command.equals("date") || command.equals("today")
-                || command.contains("today's date") || command.contains("todays date")
-                || command.contains("what date") || command.contains("what day is today")
-                || command.contains("what is the date")) {
-            String date = DateFormat.getDateInstance(DateFormat.FULL).format(new Date());
-            speak("Today is " + date + ".", listeningEnabled, true);
-            return;
-        }
-
-        if (command.equals("hi") || command.equals("hello") || command.equals("hey")
-                || command.startsWith("hi ") || command.startsWith("hello ")
-                || command.startsWith("hey ")) {
-            speak("Hello, sir. All systems ready.", listeningEnabled, true);
             return;
         }
 
@@ -746,31 +686,8 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             return;
         }
 
-        if (command.contains("stop screen share")
-                || command.contains("turn off screen eye")
-                || command.contains("stop screen eye")
-                || command.contains("disable screen eye")) {
-            JarvisScreenProjectionHelper.stop();
-            speak("Screen eye turned off, sir.", listeningEnabled, true);
-            return;
-        }
-
-        if (tryHandleInstantDeviceCommand(command)) {
-            return;
-        }
-
-        if (isScreenQuery(command)) {
-            handleScreenQuery(command);
-            return;
-        }
-
-        if (tryHandleVisionCommand(command)) {
-            return;
-        }
-
         askAINative(command);
     }
-
     private void handleWhatsAppCommand(String command) {
         String text = command == null ? "" : command.trim();
 
@@ -1023,135 +940,19 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         }
     }
 
-    private boolean tryHandleInstantDeviceCommand(String command) {
-        if (command.contains("flashlight") || command.contains("torch")) {
-            if (command.contains("off") || command.contains("stop") || command.contains("close")) {
-                speak(DeviceControlHelper.setFlashlight(this, false), listeningEnabled, true);
-                return true;
-            }
-            if (command.contains("on") || command.contains("start") || command.contains("open")) {
-                speak(DeviceControlHelper.setFlashlight(this, true), listeningEnabled, true);
-                return true;
-            }
-        }
-
-        if (command.equals("mute") || command.contains("mute volume") || command.contains("silent volume")) {
-            speak(DeviceControlHelper.adjustVolume(this, "mute"), listeningEnabled, true);
-            return true;
-        }
-        if (command.equals("unmute") || command.contains("unmute volume")) {
-            speak(DeviceControlHelper.adjustVolume(this, "unmute"), listeningEnabled, true);
-            return true;
-        }
-        if (command.contains("volume up") || command.contains("increase volume")
-                || command.contains("raise volume") || command.contains("turn up the volume")) {
-            speak(DeviceControlHelper.adjustVolume(this, "up"), listeningEnabled, true);
-            return true;
-        }
-        if (command.contains("volume down") || command.contains("decrease volume")
-                || command.contains("lower volume") || command.contains("turn down the volume")) {
-            speak(DeviceControlHelper.adjustVolume(this, "down"), listeningEnabled, true);
-            return true;
-        }
-        if (command.contains("max volume") || command.contains("full volume") || command.contains("volume full")) {
-            speak(DeviceControlHelper.adjustVolume(this, "max"), listeningEnabled, true);
-            return true;
-        }
-
-        if (command.contains("battery level") || command.contains("battery percentage")
-                || command.contains("how much battery") || command.equals("battery")
-                || command.contains("check battery") || command.contains("battery status")) {
-            speak(DeviceControlHelper.getBatteryStatus(this), listeningEnabled, true);
-            return true;
-        }
-
-        if (command.equals("lock screen") || command.equals("lock my phone")
-                || command.equals("lock the phone") || command.equals("lock the screen")) {
-            endConversationMode();
-            speak(DeviceControlHelper.lockScreen());
-            return true;
-        }
-
-        if (command.contains("take screenshot") || command.contains("take a screenshot")
-                || command.equals("screenshot")) {
-            speak(DeviceControlHelper.takeScreenshot(), listeningEnabled, true);
-            return true;
-        }
-
-        if (command.equals("go home") || command.equals("home screen") || command.equals("go to home")) {
-            speak(DeviceControlHelper.goHome(this), listeningEnabled, true);
-            return true;
-        }
-
-        if (command.equals("go back") || command.equals("press back") || command.equals("back screen")) {
-            speak(DeviceControlHelper.goBack(), listeningEnabled, true);
-            return true;
-        }
-
-        return false;
-    }
-    private boolean tryHandleVisionCommand(String command) {
-        if (jarvisVisionHelper == null) return false;
-
-        if (command.contains("forget my face") || command.contains("delete my face")) {
-            jarvisVisionHelper.forgetSavedFace();
-            speak("Done, Rakesh. I cleared your saved face photo.", listeningEnabled, true);
-            return true;
-        }
-
-        if (command.contains("remember my face") || command.contains("save my face")
-                || command.contains("learn my face") || command.contains("scan my face")
-                || command.contains("remember this is me") || command.contains("remember how i look")) {
-            runVoiceVision("Remember Rakesh's face from this photo.", true, true);
-            return true;
-        }
-
-        boolean frontQuery = command.contains("can you see me")
-                || command.contains("can u see me")
-                || command.contains("do you see me")
-                || command.contains("are you seeing me")
-                || command.contains("look at me")
-                || command.contains("how do i look")
-                || command.contains("how am i looking")
-                || command.contains("who is this")
-                || command.contains("who am i")
-                || command.contains("do you recognize me")
-                || command.contains("do you know who i am")
-                || command.contains("check my face")
-                || command.contains("see my face")
-                || command.contains("front camera");
-
-        if (frontQuery) {
-            runVoiceVision(command, true, false);
-            return true;
-        }
-
-        boolean backQuery = command.equals("what is this")
-                || command.startsWith("what is this ")
-                || command.contains("what am i holding")
-                || command.contains("what is in my hand")
-                || command.contains("what's in my hand")
-                || command.contains("what is in front of me")
-                || command.contains("what's in front of me")
-                || command.contains("whats in front of me")
-                || command.contains("look at this")
-                || command.contains("see this")
-                || command.contains("read this paper")
-                || command.contains("read this page")
-                || command.contains("read this book")
-                || command.contains("describe what you see")
-                || command.contains("what can you see")
-                || command.contains("back camera");
-
-        if (backQuery) {
-            runVoiceVision(command, false, false);
-            return true;
-        }
-
-        return false;
-    }
-
     private void runVoiceVision(String prompt, boolean useFrontCamera, boolean saveAsMyFace) {
+        boolean hasCamera = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+        if (!hasCamera) {
+            speak("Please open the Vamshi app and grant camera permission first, sir.",
+                    listeningEnabled, true);
+            return;
+        }
+        if (jarvisVisionHelper == null) {
+            speak("Visual sensors are still warming up, sir.", listeningEnabled, true);
+            return;
+        }
+
         handler.removeCallbacks(conversationTimeoutRunnable);
         clearListeningCallbacks();
         destroyRecognizerSafely();
@@ -1163,20 +964,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                     : "I tried looking, but could not get a clear view.";
             speak(spoken, listeningEnabled, true);
         });
-    }
-
-    private boolean isScreenQuery(String command) {
-        return command.contains("screen")
-                || command.contains("this photo")
-                || command.contains("this picture")
-                || command.contains("this image")
-                || command.contains("this post")
-                || command.contains("this meme")
-                || command.contains("this chat")
-                || command.contains("this message")
-                || command.contains("reply to this")
-                || command.contains("what should i reply")
-                || command.contains("suggest a reply");
     }
 
     private void handleScreenQuery(String command) {
@@ -1197,7 +984,19 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             speak(spoken, listeningEnabled, true);
         });
     }
+
+    private String buildPhoneState() {
+        boolean screenEye = JarvisScreenProjectionHelper.isActive();
+        boolean accessibility = VamshiAccessibilityService.isRunning();
+        boolean camGranted = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+        return "screenEye=" + screenEye
+                + ", accessibility=" + accessibility
+                + ", cameraPermission=" + camGranted;
+    }
+
     private void askAINative(String message) {
+        lastVoiceCommand = message != null ? message : "";
         updateNotification("Thinking...");
         askBackend(ASSIST_URL, message, true);
     }
@@ -1219,6 +1018,10 @@ public class VamshiForegroundService extends Service implements RecognitionListe
 
                 JSONObject body = new JSONObject();
                 body.put("message", message);
+                if (allowActions) {
+                    body.put("capabilities", "full_agent_v2");
+                    body.put("phoneState", buildPhoneState());
+                }
 
                 try (OutputStream os = conn.getOutputStream()) {
                     os.write(body.toString().getBytes(StandardCharsets.UTF_8));
@@ -1313,6 +1116,52 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             JSONObject action = new JSONObject(actionJson);
             String type = action.optString("type", "");
             switch (type) {
+                case "see_screen": {
+                    String question = action.optString("question", "").trim();
+                    if (question.isEmpty()) question = lastVoiceCommand;
+                    handleScreenQuery(question);
+                    return;
+                }
+                case "see_back_camera": {
+                    String question = action.optString("question", "").trim();
+                    if (question.isEmpty()) question = lastVoiceCommand;
+                    runVoiceVision(question, false, false);
+                    return;
+                }
+                case "see_front_camera": {
+                    String question = action.optString("question", "").trim();
+                    if (question.isEmpty()) question = lastVoiceCommand;
+                    runVoiceVision(question, true, false);
+                    return;
+                }
+                case "save_face": {
+                    String question = action.optString("question", "").trim();
+                    if (question.isEmpty()) question = "Remember Rakesh's face from this photo.";
+                    runVoiceVision(question, true, true);
+                    return;
+                }
+                case "forget_face":
+                    if (jarvisVisionHelper != null) {
+                        jarvisVisionHelper.forgetSavedFace();
+                        speak("Done, Rakesh. I cleared your saved face photo.", listeningEnabled, true);
+                    } else {
+                        speak("Visual sensors are not ready yet, sir.", listeningEnabled, true);
+                    }
+                    return;
+                case "stop_screen_share":
+                    JarvisScreenProjectionHelper.stop();
+                    updateNotification(listeningEnabled ? "Listening for \"Vamshi\"..." : "Ready");
+                    speak("Screen eye turned off, sir.", listeningEnabled, true);
+                    return;
+                case "youtube_search": {
+                    String query = action.optString("query", "").trim();
+                    if (query.isEmpty()) {
+                        speak("What would you like to search for on YouTube?", listeningEnabled, true);
+                    } else {
+                        searchYouTube(query);
+                    }
+                    return;
+                }
                 case "flashlight": {
                     boolean on = !"off".equalsIgnoreCase(action.optString("state", "on"));
                     speak(DeviceControlHelper.setFlashlight(this, on), listeningEnabled, true);
@@ -1374,7 +1223,10 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             String destination) {
         switch (type) {
             case "whatsapp":
-                if (msg.isEmpty()) {
+                if (contact == null || contact.trim().isEmpty()) {
+                    awaitingWhatsAppName = true;
+                    speak("Who should I send the WhatsApp message to?", listeningEnabled, true);
+                } else if (msg.isEmpty()) {
                     openWhatsAppChat(contact);
                 } else {
                     sendWhatsAppToContact(contact, msg);
