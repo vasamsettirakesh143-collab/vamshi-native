@@ -23,7 +23,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
-import java.lang.reflect.Field;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -40,7 +39,7 @@ public class JarvisScreenHelper {
     private static final int MAX_SCREENSHOT_DIM = 1024;
     private static final int JPEG_QUALITY = 80;
     private static final int MAX_TEXT_CHARS = 2200;
-    private static final long SCREENSHOT_TIMEOUT_MS = 8000;
+    private static final long SCREENSHOT_TIMEOUT_MS = 10000;
     private static final int HTTP_TIMEOUT_MS = 45000;
 
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -51,7 +50,7 @@ public class JarvisScreenHelper {
             final String chatUrl,
             final ScreenCallback callback) {
 
-        AccessibilityService service = getAccessibilityInstance();
+        AccessibilityService service = VamshiAccessibilityService.getInstance();
         if (service == null) {
             postOnce(new AtomicBoolean(false), callback,
                     "Please enable the Vamshi accessibility service in Settings first, Rakesh.");
@@ -62,9 +61,14 @@ public class JarvisScreenHelper {
         final AtomicBoolean delivered = new AtomicBoolean(false);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            captureScreenshotAndSend(service, userCommand, extractedText, visionUrl, chatUrl, delivered, callback);
+            // Brief 200ms pause lets any mic/system toast clear before capturing.
+            mainHandler.postDelayed(() ->
+                    captureScreenshotAndSend(
+                            service, userCommand, extractedText,
+                            visionUrl, chatUrl, delivered, callback, true),
+                    200);
         } else {
-            fallbackToTextOnly(userCommand, extractedText, chatUrl, delivered, callback, false);
+            fallbackToTextOnly(userCommand, extractedText, chatUrl, delivered, callback, "old Android version");
         }
     }
 
@@ -76,14 +80,15 @@ public class JarvisScreenHelper {
             final String visionUrl,
             final String chatUrl,
             final AtomicBoolean delivered,
-            final ScreenCallback callback) {
+            final ScreenCallback callback,
+            final boolean allowRetry) {
 
         final AtomicBoolean screenshotHandled = new AtomicBoolean(false);
 
         final Runnable timeoutTask = () -> {
             if (screenshotHandled.compareAndSet(false, true)) {
                 Log.w(TAG, "Screenshot timed out -> falling back to text");
-                fallbackToTextOnly(userCommand, extractedText, chatUrl, delivered, callback, true);
+                fallbackToTextOnly(userCommand, extractedText, chatUrl, delivered, callback, "screenshot timed out");
             }
         };
         mainHandler.postDelayed(timeoutTask, SCREENSHOT_TIMEOUT_MS);
@@ -98,26 +103,10 @@ public class JarvisScreenHelper {
                             if (!screenshotHandled.compareAndSet(false, true)) return;
                             mainHandler.removeCallbacks(timeoutTask);
 
-                            Bitmap swBitmap = null;
-                            HardwareBuffer hb = null;
-                            try {
-                                hb = result.getHardwareBuffer();
-                                ColorSpace cs = result.getColorSpace();
-                                Bitmap hwBitmap = Bitmap.wrapHardwareBuffer(hb, cs);
-                                if (hwBitmap != null) {
-                                    swBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, false);
-                                    hwBitmap.recycle();
-                                }
-                            } catch (Exception e) {
-                                Log.e(TAG, "HardwareBuffer convert failed: " + e.getMessage());
-                            } finally {
-                                if (hb != null) {
-                                    try { hb.close(); } catch (Exception ignored) {}
-                                }
-                            }
-
+                            Bitmap swBitmap = extractSoftwareBitmap(result);
                             if (swBitmap == null) {
-                                fallbackToTextOnly(userCommand, extractedText, chatUrl, delivered, callback, true);
+                                fallbackToTextOnly(userCommand, extractedText, chatUrl, delivered, callback,
+                                        "could not decode screen buffer");
                                 return;
                             }
 
@@ -139,7 +128,8 @@ public class JarvisScreenHelper {
                                     postOnce(delivered, callback, reply);
                                 } catch (Exception e) {
                                     Log.e(TAG, "Screen vision upload failed: " + e.getMessage());
-                                    fallbackToTextOnly(userCommand, extractedText, chatUrl, delivered, callback, true);
+                                    fallbackToTextOnly(userCommand, extractedText, chatUrl, delivered, callback,
+                                            "vision upload failed: " + e.getClass().getSimpleName());
                                 }
                             }, "vamshi-screen-vision");
                             t.setDaemon(true);
@@ -151,15 +141,75 @@ public class JarvisScreenHelper {
                             if (!screenshotHandled.compareAndSet(false, true)) return;
                             mainHandler.removeCallbacks(timeoutTask);
                             Log.w(TAG, "takeScreenshot failed with code " + errorCode);
-                            fallbackToTextOnly(userCommand, extractedText, chatUrl, delivered, callback, true);
+
+                            // Error code 3 = interval too short -> retry once after 1.1s.
+                            if (errorCode == 3 && allowRetry) {
+                                mainHandler.postDelayed(() ->
+                                        captureScreenshotAndSend(
+                                                service, userCommand, extractedText,
+                                                visionUrl, chatUrl, delivered, callback, false),
+                                        1100);
+                                return;
+                            }
+
+                            String reason = explainScreenshotError(errorCode);
+                            fallbackToTextOnly(userCommand, extractedText, chatUrl, delivered, callback, reason);
                         }
                     });
         } catch (Exception e) {
             if (screenshotHandled.compareAndSet(false, true)) {
                 mainHandler.removeCallbacks(timeoutTask);
                 Log.w(TAG, "takeScreenshot threw: " + e.getMessage());
-                fallbackToTextOnly(userCommand, extractedText, chatUrl, delivered, callback, true);
+                fallbackToTextOnly(userCommand, extractedText, chatUrl, delivered, callback,
+                        "screenshot exception: " + e.getClass().getSimpleName());
             }
+        }
+    }
+
+    @RequiresApi(api = Build.VERSION_CODES.R)
+    private static Bitmap extractSoftwareBitmap(AccessibilityService.ScreenshotResult result) {
+        HardwareBuffer hb = null;
+        try {
+            hb = result.getHardwareBuffer();
+            if (hb == null) return null;
+
+            ColorSpace cs = result.getColorSpace();
+            Bitmap hwBitmap = null;
+            try {
+                hwBitmap = Bitmap.wrapHardwareBuffer(hb, cs);
+            } catch (Exception ignored) {}
+
+            if (hwBitmap == null) {
+                try {
+                    hwBitmap = Bitmap.wrapHardwareBuffer(hb, null);
+                } catch (Exception ignored) {}
+            }
+
+            if (hwBitmap != null) {
+                Bitmap copy = hwBitmap.copy(Bitmap.Config.ARGB_8888, false);
+                hwBitmap.recycle();
+                if (copy != null) {
+                    return copy;
+                }
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "HardwareBuffer convert failed: " + e.getMessage());
+        } finally {
+            if (hb != null) {
+                try { hb.close(); } catch (Exception ignored) {}
+            }
+        }
+        return null;
+    }
+
+    private static String explainScreenshotError(int errorCode) {
+        switch (errorCode) {
+            case 2:
+                return "Android says screenshot permission is inactive (code 2). Please turn Vamshi Accessibility off and back on.";
+            case 6:
+                return "this app blocks screenshots for privacy (code 6)";
+            default:
+                return "screenshot error code " + errorCode;
         }
     }
 
@@ -169,12 +219,10 @@ public class JarvisScreenHelper {
             final String chatUrl,
             final AtomicBoolean delivered,
             final ScreenCallback callback,
-            final boolean screenshotFailed) {
+            final String failReason) {
 
         if (extractedText == null || extractedText.trim().isEmpty()) {
-            String msg = screenshotFailed
-                    ? "I could not see this screen right now. If you just installed the update, turn Vamshi Accessibility off and back on once in Settings."
-                    : "I cannot find any readable text on this screen right now.";
+            String msg = "I could not read this screen because " + failReason + ".";
             postOnce(delivered, callback, msg);
             return;
         }
@@ -204,7 +252,6 @@ public class JarvisScreenHelper {
         try {
             List<AccessibilityWindowInfo> windows = service.getWindows();
             if (windows != null && !windows.isEmpty()) {
-                // Active application window first.
                 for (AccessibilityWindowInfo win : windows) {
                     if (win == null || win.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
                     if (!win.isActive()) continue;
@@ -213,7 +260,6 @@ public class JarvisScreenHelper {
                         collectNodeText(root, sb, 0);
                     }
                 }
-                // Any other visible application windows (split screen / popups).
                 if (sb.length() < 40) {
                     for (AccessibilityWindowInfo win : windows) {
                         if (win == null || win.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
@@ -344,20 +390,6 @@ public class JarvisScreenHelper {
         } finally {
             if (conn != null) conn.disconnect();
         }
-    }
-
-    private static AccessibilityService getAccessibilityInstance() {
-        if (!VamshiAccessibilityService.isRunning()) return null;
-        try {
-            Field f = VamshiAccessibilityService.class.getDeclaredField("instance");
-            f.setAccessible(true);
-            Object obj = f.get(null);
-            if (obj instanceof AccessibilityService) {
-                return (AccessibilityService) obj;
-            }
-        } catch (Exception ignored) {
-        }
-        return null;
     }
 
     private static void postOnce(AtomicBoolean delivered, ScreenCallback callback, String reply) {
