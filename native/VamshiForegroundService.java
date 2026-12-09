@@ -163,19 +163,19 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         Notification notification = buildNotification(initialStatus);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            boolean hasCam = ContextCompat.checkSelfPermission(
-                    this, Manifest.permission.CAMERA)
-                    == PackageManager.PERMISSION_GRANTED;
-            int baseType = hasMic
+            int primaryType = hasMic
                     ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                     : ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
-            int fullType = (hasMic && hasCam)
-                    ? (baseType | ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
-                    : baseType;
             try {
-                startForeground(NOTIFICATION_ID, notification, fullType);
+                startForeground(NOTIFICATION_ID, notification, primaryType);
             } catch (Exception e) {
-                startForeground(NOTIFICATION_ID, notification, baseType);
+                try {
+                    startForeground(NOTIFICATION_ID, notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                } catch (Exception ignored) {
+                    stopSelf();
+                    return START_NOT_STICKY;
+                }
             }
         } else {
             startForeground(NOTIFICATION_ID, notification);
