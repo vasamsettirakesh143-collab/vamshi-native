@@ -1,6 +1,7 @@
 package com.vamshi.ai;
 
 import android.accessibilityservice.AccessibilityService;
+import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.ColorSpace;
 import android.hardware.HardwareBuffer;
@@ -45,35 +46,89 @@ public class JarvisScreenHelper {
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     public static void analyzeScreen(
+            final Context context,
             final String userCommand,
             final String visionUrl,
             final String chatUrl,
             final ScreenCallback callback) {
 
         AccessibilityService service = VamshiAccessibilityService.getInstance();
-        if (service == null) {
-            postOnce(new AtomicBoolean(false), callback,
-                    "Please enable the Vamshi accessibility service in Settings first, Rakesh.");
+        final String extractedText = service != null ? extractAllScreenText(service) : "";
+        final AtomicBoolean delivered = new AtomicBoolean(false);
+
+        // Priority 1: 1-tap MediaProjection Screen Eye (works on all Android 14-16 devices).
+        if (JarvisScreenProjectionHelper.isActive()) {
+            mainHandler.postDelayed(() ->
+                    JarvisScreenProjectionHelper.captureBitmap(context, (bmp, err) -> {
+                        if (bmp != null) {
+                            sendBitmapToVision(bmp, userCommand, extractedText, visionUrl, chatUrl, delivered, callback);
+                        } else if (service != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            captureAccessibilityScreenshot(
+                                    service, userCommand, extractedText,
+                                    visionUrl, chatUrl, delivered, callback, true);
+                        } else {
+                            String reason = err != null ? err : "screen share stopped";
+                            fallbackToTextOnly(userCommand, extractedText, chatUrl, delivered, callback, reason);
+                        }
+                    }),
+                    200);
             return;
         }
 
-        final String extractedText = extractAllScreenText(service);
-        final AtomicBoolean delivered = new AtomicBoolean(false);
+        // Priority 2: Accessibility screenshot / text when Screen Eye hasn't been tapped yet.
+        if (service == null) {
+            postOnce(delivered, callback,
+                    "Open the Vamshi app and tap Screen Eye once so I can see your screen anytime.");
+            return;
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            // Brief 200ms pause lets any mic/system toast clear before capturing.
             mainHandler.postDelayed(() ->
-                    captureScreenshotAndSend(
+                    captureAccessibilityScreenshot(
                             service, userCommand, extractedText,
                             visionUrl, chatUrl, delivered, callback, true),
                     200);
         } else {
-            fallbackToTextOnly(userCommand, extractedText, chatUrl, delivered, callback, "old Android version");
+            fallbackToTextOnly(userCommand, extractedText, chatUrl, delivered, callback, "tap Screen Eye in the app");
         }
     }
 
+    private static void sendBitmapToVision(
+            final Bitmap readyBitmap,
+            final String userCommand,
+            final String extractedText,
+            final String visionUrl,
+            final String chatUrl,
+            final AtomicBoolean delivered,
+            final ScreenCallback callback) {
+
+        Thread t = new Thread(() -> {
+            try {
+                byte[] jpeg = resizeAndCompress(readyBitmap);
+                String prompt = "The user asked about their Android phone screen: \""
+                        + userCommand
+                        + "\". Look closely at the screenshot (any photo, person, image, video, app, or text). "
+                        + "Ignore status bar icons and battery indicators. Answer warmly and naturally in 1 to 3 concise spoken sentences with no markdown or emojis.";
+                if (!extractedText.isEmpty()) {
+                    String snippet = extractedText.length() > 600
+                            ? extractedText.substring(0, 600)
+                            : extractedText;
+                    prompt += "\nVisible text hint: " + snippet;
+                }
+                String reply = postVision(visionUrl, prompt, jpeg);
+                postOnce(delivered, callback, reply);
+            } catch (Exception e) {
+                Log.e(TAG, "Screen vision upload failed: " + e.getMessage());
+                fallbackToTextOnly(userCommand, extractedText, chatUrl, delivered, callback,
+                        "vision upload failed: " + e.getClass().getSimpleName());
+            }
+        }, "vamshi-screen-vision");
+        t.setDaemon(true);
+        t.start();
+    }
+
     @RequiresApi(api = Build.VERSION_CODES.R)
-    private static void captureScreenshotAndSend(
+    private static void captureAccessibilityScreenshot(
             final AccessibilityService service,
             final String userCommand,
             final String extractedText,
@@ -87,8 +142,8 @@ public class JarvisScreenHelper {
 
         final Runnable timeoutTask = () -> {
             if (screenshotHandled.compareAndSet(false, true)) {
-                Log.w(TAG, "Screenshot timed out -> falling back to text");
-                fallbackToTextOnly(userCommand, extractedText, chatUrl, delivered, callback, "screenshot timed out");
+                fallbackToTextOnly(userCommand, extractedText, chatUrl, delivered, callback,
+                        "tap Screen Eye in the Vamshi app once");
             }
         };
         mainHandler.postDelayed(timeoutTask, SCREENSHOT_TIMEOUT_MS);
@@ -106,62 +161,37 @@ public class JarvisScreenHelper {
                             Bitmap swBitmap = extractSoftwareBitmap(result);
                             if (swBitmap == null) {
                                 fallbackToTextOnly(userCommand, extractedText, chatUrl, delivered, callback,
-                                        "could not decode screen buffer");
+                                        "tap Screen Eye in the Vamshi app once");
                                 return;
                             }
-
-                            final Bitmap readyBitmap = swBitmap;
-                            Thread t = new Thread(() -> {
-                                try {
-                                    byte[] jpeg = resizeAndCompress(readyBitmap);
-                                    String prompt = "The user asked about their Android phone screen: \""
-                                            + userCommand
-                                            + "\". Look closely at the screenshot (any photo, person, image, video, app, or text). "
-                                            + "Ignore status bar icons and battery indicators. Answer warmly and naturally in 1 to 3 concise spoken sentences with no markdown or emojis.";
-                                    if (!extractedText.isEmpty()) {
-                                        String snippet = extractedText.length() > 600
-                                                ? extractedText.substring(0, 600)
-                                                : extractedText;
-                                        prompt += "\nVisible text hint: " + snippet;
-                                    }
-                                    String reply = postVision(visionUrl, prompt, jpeg);
-                                    postOnce(delivered, callback, reply);
-                                } catch (Exception e) {
-                                    Log.e(TAG, "Screen vision upload failed: " + e.getMessage());
-                                    fallbackToTextOnly(userCommand, extractedText, chatUrl, delivered, callback,
-                                            "vision upload failed: " + e.getClass().getSimpleName());
-                                }
-                            }, "vamshi-screen-vision");
-                            t.setDaemon(true);
-                            t.start();
+                            sendBitmapToVision(swBitmap, userCommand, extractedText, visionUrl, chatUrl, delivered, callback);
                         }
 
                         @Override
                         public void onFailure(int errorCode) {
                             if (!screenshotHandled.compareAndSet(false, true)) return;
                             mainHandler.removeCallbacks(timeoutTask);
-                            Log.w(TAG, "takeScreenshot failed with code " + errorCode);
 
-                            // Error code 3 = interval too short -> retry once after 1.1s.
                             if (errorCode == 3 && allowRetry) {
                                 mainHandler.postDelayed(() ->
-                                        captureScreenshotAndSend(
+                                        captureAccessibilityScreenshot(
                                                 service, userCommand, extractedText,
                                                 visionUrl, chatUrl, delivered, callback, false),
                                         1100);
                                 return;
                             }
 
-                            String reason = explainScreenshotError(errorCode);
+                            String reason = errorCode == 6
+                                    ? "this app blocks screenshots for privacy"
+                                    : "tap Screen Eye in the Vamshi app once";
                             fallbackToTextOnly(userCommand, extractedText, chatUrl, delivered, callback, reason);
                         }
                     });
         } catch (Exception e) {
             if (screenshotHandled.compareAndSet(false, true)) {
                 mainHandler.removeCallbacks(timeoutTask);
-                Log.w(TAG, "takeScreenshot threw: " + e.getMessage());
                 fallbackToTextOnly(userCommand, extractedText, chatUrl, delivered, callback,
-                        "screenshot exception: " + e.getClass().getSimpleName());
+                        "Android blocked Accessibility capture. Tap Screen Eye in the Vamshi app once");
             }
         }
     }
@@ -202,17 +232,6 @@ public class JarvisScreenHelper {
         return null;
     }
 
-    private static String explainScreenshotError(int errorCode) {
-        switch (errorCode) {
-            case 2:
-                return "Android says screenshot permission is inactive (code 2). Please turn Vamshi Accessibility off and back on.";
-            case 6:
-                return "this app blocks screenshots for privacy (code 6)";
-            default:
-                return "screenshot error code " + errorCode;
-        }
-    }
-
     private static void fallbackToTextOnly(
             final String userCommand,
             final String extractedText,
@@ -222,8 +241,7 @@ public class JarvisScreenHelper {
             final String failReason) {
 
         if (extractedText == null || extractedText.trim().isEmpty()) {
-            String msg = "I could not read this screen because " + failReason + ".";
-            postOnce(delivered, callback, msg);
+            postOnce(delivered, callback, "I cannot see the screen right now — " + failReason + ".");
             return;
         }
 
