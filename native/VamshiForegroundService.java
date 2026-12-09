@@ -157,24 +157,49 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                 this, Manifest.permission.RECORD_AUDIO)
                 == PackageManager.PERMISSION_GRANTED;
 
-        String initialStatus = hasMic
-                ? "Listening for \"Vamshi\"..."
-                : "Open app to grant microphone permission";
+        String controlExtra = intent != null ? intent.getStringExtra("control") : null;
+        if ("stop_screen_share".equals(controlExtra)) {
+            JarvisScreenProjectionHelper.stop();
+        }
+
+        boolean hasIncomingProj = intent != null && intent.hasExtra("media_proj_data");
+        boolean keepProjType = hasIncomingProj || JarvisScreenProjectionHelper.isActive();
+
+        String initialStatus = keepProjType
+                ? "Screen Eye active • Listening..."
+                : (hasMic
+                        ? "Listening for \"Vamshi\"..."
+                        : "Open app to grant microphone permission");
         Notification notification = buildNotification(initialStatus);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            int primaryType = hasMic
-                    ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                    : ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
+            int primaryType;
+            if (keepProjType) {
+                primaryType = hasMic
+                        ? (ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                                | ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                        : ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+            } else {
+                primaryType = hasMic
+                        ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                        : ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
+            }
             try {
                 startForeground(NOTIFICATION_ID, notification, primaryType);
             } catch (Exception e) {
                 try {
-                    startForeground(NOTIFICATION_ID, notification,
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-                } catch (Exception ignored) {
-                    stopSelf();
-                    return START_NOT_STICKY;
+                    int fallbackType = keepProjType
+                            ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                            : ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
+                    startForeground(NOTIFICATION_ID, notification, fallbackType);
+                } catch (Exception e2) {
+                    try {
+                        startForeground(NOTIFICATION_ID, notification,
+                                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                    } catch (Exception ignored) {
+                        stopSelf();
+                        return START_NOT_STICKY;
+                    }
                 }
             }
         } else {
@@ -185,10 +210,31 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             initTextToSpeech();
         }
 
-        // Handle pause/resume requests from MainActivity's in-app mic button.
-        if (intent != null && intent.hasExtra("control")) {
-            String control = intent.getStringExtra("control");
-            if ("pause_mic".equals(control)) {
+        if (hasIncomingProj) {
+            if (hasMic && !listeningEnabled) {
+                listeningEnabled = true;
+            }
+            int projCode = intent.getIntExtra("media_proj_code", android.app.Activity.RESULT_CANCELED);
+            Intent projData;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                projData = intent.getParcelableExtra("media_proj_data", Intent.class);
+            } else {
+                projData = intent.getParcelableExtra("media_proj_data");
+            }
+            boolean started = JarvisScreenProjectionHelper.start(this, projCode, projData);
+            if (started) {
+                updateNotification("Screen Eye active • Listening...");
+                speak("Screen eye is active, sir. Ask me what is on your screen anytime.", listeningEnabled, false);
+            } else {
+                updateNotification("Screen Eye failed");
+                speak("Could not start screen eye. Please tap Screen Eye and choose Entire screen.", listeningEnabled, false);
+            }
+            return START_STICKY;
+        }
+
+        // Handle pause/resume/screen-share control requests from MainActivity.
+        if (controlExtra != null) {
+            if ("pause_mic".equals(controlExtra)) {
                 micPausedByUi = true;
                 endConversationMode();
                 if (jarvisVoicePlayer != null) jarvisVoicePlayer.stop();
@@ -196,7 +242,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                 destroyRecognizerSafely();
                 updateNotification("Paused (using app mic)");
                 return START_STICKY;
-            } else if ("resume_mic".equals(control)) {
+            } else if ("resume_mic".equals(controlExtra)) {
                 micPausedByUi = false;
                 if (hasMic) {
                     listeningEnabled = true;
@@ -204,6 +250,9 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                         scheduleRecreateAndListen(500);
                     }
                 }
+                return START_STICKY;
+            } else if ("stop_screen_share".equals(controlExtra)) {
+                updateNotification(hasMic ? "Listening for \"Vamshi\"..." : "Ready");
                 return START_STICKY;
             }
         }
@@ -697,6 +746,15 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             return;
         }
 
+        if (command.contains("stop screen share")
+                || command.contains("turn off screen eye")
+                || command.contains("stop screen eye")
+                || command.contains("disable screen eye")) {
+            JarvisScreenProjectionHelper.stop();
+            speak("Screen eye turned off, sir.", listeningEnabled, true);
+            return;
+        }
+
         if (tryHandleInstantDeviceCommand(command)) {
             return;
         }
@@ -1122,8 +1180,8 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     }
 
     private void handleScreenQuery(String command) {
-        if (!VamshiAccessibilityService.isRunning()) {
-            speak("Please enable the Vamshi accessibility service in Settings first, Rakesh.");
+        if (!JarvisScreenProjectionHelper.isActive() && !VamshiAccessibilityService.isRunning()) {
+            speak("Open the Vamshi app and tap Screen Eye once so I can see your screen.");
             return;
         }
 
@@ -1132,7 +1190,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         destroyRecognizerSafely();
         updateNotification("Looking at screen...");
 
-        JarvisScreenHelper.analyzeScreen(command, VISION_URL, CHAT_URL, reply -> {
+        JarvisScreenHelper.analyzeScreen(this, command, VISION_URL, CHAT_URL, reply -> {
             String spoken = (reply != null && !reply.trim().isEmpty())
                     ? reply
                     : "I looked at your screen, but could not describe it clearly.";
@@ -1449,6 +1507,8 @@ public class VamshiForegroundService extends Service implements RecognitionListe
 
     @Override
     public void onDestroy() {
+        JarvisScreenProjectionHelper.stop();
+
         if (handler != null) {
             handler.removeCallbacksAndMessages(null);
         }
