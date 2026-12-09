@@ -1,15 +1,20 @@
 package com.vamshi.ai;
 
 import android.Manifest;
+import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.SurfaceTexture;
 import android.hardware.Camera;
+import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.speech.RecognitionListener;
@@ -22,6 +27,8 @@ import android.widget.ImageButton;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
@@ -68,6 +75,8 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
     private ChatAdapter chatAdapter;
     private ArrayList<ChatMessage> chatMessages;
 
+    private Button btnScreenShare;
+    private ActivityResultLauncher<Intent> screenCaptureLauncher;
     private SpeechRecognizer speechRecognizer;
     private boolean micActive = false;
 
@@ -84,6 +93,26 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        screenCaptureLauncher = registerForActivityResult(
+                new ActivityResultContracts.StartActivityForResult(),
+                result -> {
+                    if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
+                        Intent projIntent = new Intent(this, VamshiForegroundService.class);
+                        projIntent.putExtra("media_proj_code", result.getResultCode());
+                        projIntent.putExtra("media_proj_data", result.getData());
+                        ContextCompat.startForegroundService(this, projIntent);
+                        updateScreenShareButtonUi(true);
+                        new Handler(Looper.getMainLooper())
+                                .postDelayed(this::refreshScreenShareButton, 700);
+                        Toast.makeText(this,
+                                "Screen Eye ON! Open any app and ask Vamshi.",
+                                Toast.LENGTH_LONG).show();
+                    } else {
+                        refreshScreenShareButton();
+                        Toast.makeText(this, "Screen Eye cancelled", Toast.LENGTH_SHORT).show();
+                    }
+                });
 
         try {
             setContentView(R.layout.activity_main);
@@ -104,6 +133,7 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
 
             Button btnAccessibility = findViewById(R.id.btnAccessibility);
             Button btnNotifications = findViewById(R.id.btnNotifications);
+            btnScreenShare = findViewById(R.id.btnScreenShare);
 
             btnAccessibility.setOnClickListener(v -> {
                 try {
@@ -116,6 +146,11 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
                     startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
                 } catch (Exception ignored) {}
             });
+
+            if (btnScreenShare != null) {
+                refreshScreenShareButton();
+                btnScreenShare.setOnClickListener(v -> toggleScreenShare());
+            }
 
             requestNeededPermissions();
             startBackgroundService();
@@ -693,9 +728,48 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
     @Override public void onPartialResults(Bundle partialResults) {}
     @Override public void onEvent(int eventType, Bundle params) {}
 
+    private void toggleScreenShare() {
+        if (JarvisScreenProjectionHelper.isActive()) {
+            sendServiceControl("stop_screen_share");
+            updateScreenShareButtonUi(false);
+            Toast.makeText(this, "Screen Eye turned off", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        MediaProjectionManager mpm = (MediaProjectionManager)
+                getSystemService(MEDIA_PROJECTION_SERVICE);
+        if (mpm == null) {
+            Toast.makeText(this, "Screen share not supported", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Toast.makeText(this, "Select \"Entire screen\" and tap Start", Toast.LENGTH_SHORT).show();
+        screenCaptureLauncher.launch(mpm.createScreenCaptureIntent());
+    }
+
+    private void refreshScreenShareButton() {
+        updateScreenShareButtonUi(JarvisScreenProjectionHelper.isActive());
+    }
+
+    private void updateScreenShareButtonUi(boolean active) {
+        if (btnScreenShare == null) return;
+        if (active) {
+            btnScreenShare.setText("Screen Eye: ON");
+            btnScreenShare.setTextColor(0xFF4CAF50);
+            btnScreenShare.setBackgroundTintList(ColorStateList.valueOf(0xFF0D2614));
+        } else {
+            btnScreenShare.setText("Screen Eye");
+            btnScreenShare.setTextColor(0xFFFF5252);
+            btnScreenShare.setBackgroundTintList(ColorStateList.valueOf(0xFF1A0000));
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        refreshScreenShareButton();
+    }
+
     @Override
     protected void onDestroy() {
         stopMic(false);
         super.onDestroy();
     }
-}
