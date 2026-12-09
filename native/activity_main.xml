@@ -25,7 +25,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="horizontal"
-        android:padding="8dp"
+        android:padding="6dp"
         android:background="#050505">
 
         <Button
@@ -33,9 +33,9 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:layout_margin="4dp"
+            android:layout_margin="3dp"
             android:text="Accessibility"
-            android:textSize="12sp"
+            android:textSize="11sp"
             android:textColor="#FF5252"
             android:backgroundTint="#1A0000" />
 
@@ -44,9 +44,20 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:layout_margin="4dp"
-            android:text="Notification Access"
-            android:textSize="12sp"
+            android:layout_margin="3dp"
+            android:text="Notifications"
+            android:textSize="11sp"
+            android:textColor="#FF5252"
+            android:backgroundTint="#1A0000" />
+
+        <Button
+            android:id="@+id/btnScreenShare"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:layout_margin="3dp"
+            android:text="Screen Eye"
+            android:textSize="11sp"
             android:textColor="#FF5252"
             android:backgroundTint="#1A0000" />
     </LinearLayout>
@@ -101,4 +112,5 @@
             android:src="@android:drawable/ic_menu_send"
             android:tint="#FF1744" />
     </LinearLayout>
+
 </LinearLayout>
