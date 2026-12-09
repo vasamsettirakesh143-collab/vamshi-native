@@ -685,13 +685,22 @@ public class VamshiAccessibilityService extends AccessibilityService {
         return result != null;
     }
 
+public static VamshiAccessibilityService getInstance() {
+        return instance;
+    }
 
     @Override
     protected void onServiceConnected() {
-
         super.onServiceConnected();
-
         instance = this;
+        try {
+            android.accessibilityservice.AccessibilityServiceInfo info = getServiceInfo();
+            if (info != null) {
+                info.flags |= android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                        | android.accessibilityservice.AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
+                setServiceInfo(info);
+            }
+        } catch (Exception ignored) {}
     }
 
 
@@ -699,6 +708,11 @@ public class VamshiAccessibilityService extends AccessibilityService {
 
         if (instance == null) {
             return "Accessibility service is not running.";
+        }
+
+        String multiWindow = JarvisScreenHelper.extractAllScreenText(instance);
+        if (multiWindow != null && !multiWindow.isEmpty()) {
+            return multiWindow;
         }
 
         AccessibilityNodeInfo root =
