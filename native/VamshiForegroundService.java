@@ -10,6 +10,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.media.AudioAttributes;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
@@ -103,6 +104,14 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     private boolean receptionistEndAfterSpeech = false;
     private int receptionistTurn = 0;
     private int receptionistMicRetryCount = 0;
+    private AudioAttributes defaultTtsAudioAttributes;
+    private AudioAttributes callTtsAudioAttributes;
+    private boolean pendingCallAnnounce = false;
+    private String announcedCallerName = "";
+    private int savedAlarmVolume = -1;
+    private String lastReceptionistSpoken = "";
+    private String lastCallerCapturedText = "";
+    private boolean receptionistMicBlocked = false;
     private String currentCallerNumber = "";
     private String currentCallerName = "";
     private String lastMissedCallerSummary = "";
@@ -126,8 +135,18 @@ public class VamshiForegroundService extends Service implements RecognitionListe
 
     private final Runnable speechTimeoutRunnable = () -> {
         if (isSpeaking) {
+            String stalledId = activeUtteranceId;
             if (jarvisVoicePlayer != null) {
                 jarvisVoicePlayer.stop();
+            }
+            if (textToSpeech != null) {
+                try {
+                    textToSpeech.stop();
+                } catch (Exception ignored) {}
+            }
+            if (stalledId.startsWith("vamshi_recep_") || stalledId.startsWith("vamshi_ring_")) {
+                onSpeechFinished(stalledId);
+                return;
             }
             isSpeaking = false;
             keepConversationAfterSpeech = false;
@@ -140,8 +159,31 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     };
 
     private final Runnable listenWatchdogRunnable = () -> {
-        if (listeningEnabled && !micPausedByUi && !isSpeaking && !isMediaOrCallActive()) {
+        if ((listeningEnabled || callRinging) && !micPausedByUi && !isSpeaking && !isMediaOrCallActive()) {
             initSpeechRecognizer();
+        }
+    };
+
+    private final Runnable announceIncomingCallRunnable = () -> {
+        if (!callRinging) {
+            pendingCallAnnounce = false;
+            return;
+        }
+        pendingCallAnnounce = false;
+        refreshCallerIdentity("");
+        String caller = getDisplayCaller();
+        announcedCallerName = caller;
+        if (autoReceptionistEnabled) {
+            updateNotification("Auto-receptionist: " + caller);
+            speakCallPrompt("Incoming call from " + caller + ". Answering shortly.",
+                    false, false, true);
+            handler.removeCallbacks(autoReceptionistRunnable);
+            handler.postDelayed(autoReceptionistRunnable, 3400);
+        } else {
+            updateNotification("Incoming call: " + caller);
+            speakCallPrompt("Incoming call from " + caller
+                            + ". Say answer, speaker, decline, or take this call.",
+                    false, false, true);
         }
     };
 
@@ -154,12 +196,11 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     private final Runnable receptionistSilenceTimeoutRunnable = () -> {
         if (receptionistSessionActive && callActiveOffhook && awaitingReceptionistSpeech) {
             awaitingReceptionistSpeech = false;
-            lastMissedCallerSummary = "I answered " + getDisplayCaller()
-                    + "'s call on speakerphone and asked them to expect a callback.";
-            speakReceptionistLine(
-                    "Hi, Rakesh is unavailable right now and will call you back shortly. Goodbye.",
+            speakCallPrompt(
+                    "Okay, I have noted your call and Rakesh will call you back shortly. Goodbye.",
                     false,
-                    true);
+                    true,
+                    false);
         }
     };
 
@@ -189,6 +230,15 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                     "VamshiAI:ForegroundWakeLock");
             wakeLock.acquire();
         }
+
+        defaultTtsAudioAttributes = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build();
+        callTtsAudioAttributes = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ALARM)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build();
 
         jarvisVoicePlayer = new JarvisVoicePlayer(this, TTS_URL);
         jarvisVoicePlayer.setVoice("jarvis");
@@ -504,6 +554,13 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         handler.removeCallbacks(speechTimeoutRunnable);
         isSpeaking = false;
 
+        if (utteranceId.startsWith("vamshi_ring_")) {
+            if (callRinging) {
+                scheduleRecreateAndListen(200);
+            }
+            return;
+        }
+
         if (utteranceId.startsWith("vamshi_recep_")) {
             boolean shouldEnd = receptionistEndAfterSpeech;
             boolean shouldListen = receptionistListenAfterSpeech;
@@ -511,14 +568,14 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             receptionistListenAfterSpeech = false;
 
             if (shouldEnd) {
-                handler.postDelayed(() -> CallUtil.endCall(this), 450);
+                handler.postDelayed(() -> CallUtil.endCall(this), 700);
                 return;
             }
             if (shouldListen && receptionistSessionActive && callActiveOffhook) {
                 awaitingReceptionistSpeech = true;
                 receptionistMicRetryCount = 0;
                 handler.removeCallbacks(receptionistSilenceTimeoutRunnable);
-                handler.postDelayed(receptionistSilenceTimeoutRunnable, 9500);
+                handler.postDelayed(receptionistSilenceTimeoutRunnable, 8500);
                 scheduleRecreateAndListen(250);
                 return;
             }
@@ -1376,18 +1433,91 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         return "unknown caller";
     }
 
+    private void refreshCallerIdentity(String rawNumber) {
+        String num = rawNumber != null ? rawNumber.trim() : "";
+        if (!num.isEmpty()) {
+            currentCallerNumber = num;
+            String resolved = CallUtil.lookupCallerName(this, num);
+            if (!resolved.isEmpty()) {
+                currentCallerName = resolved;
+                return;
+            }
+        }
+        if (!currentCallerNumber.isEmpty() && (currentCallerName.isEmpty() || currentCallerName.equals(currentCallerNumber))) {
+            String resolved = CallUtil.lookupCallerName(this, currentCallerNumber);
+            if (!resolved.isEmpty()) {
+                currentCallerName = resolved;
+                return;
+            }
+        }
+        String[] logEntry = CallUtil.lookupRecentCallLogEntry(this);
+        if (logEntry != null && logEntry.length == 2) {
+            if (currentCallerNumber.isEmpty() && !logEntry[0].isEmpty()) {
+                currentCallerNumber = logEntry[0];
+            }
+            if (!logEntry[1].isEmpty()) {
+                currentCallerName = logEntry[1];
+                return;
+            }
+        }
+        String notifHint = VamshiNotificationListenerService.getRecentCallerName(20000L);
+        if (!notifHint.isEmpty()) {
+            currentCallerName = notifHint;
+        } else if (currentCallerName.isEmpty() && !currentCallerNumber.isEmpty()) {
+            currentCallerName = currentCallerNumber;
+        }
+    }
+
+    private void boostAlarmVolumeForCall() {
+        if (audioManager == null) return;
+        try {
+            if (savedAlarmVolume < 0) {
+                savedAlarmVolume = audioManager.getStreamVolume(AudioManager.STREAM_ALARM);
+            }
+            int max = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM);
+            int target = Math.max(1, (int) Math.round(max * 0.90));
+            audioManager.setStreamVolume(AudioManager.STREAM_ALARM, target, 0);
+        } catch (Exception ignored) {}
+    }
+
+    private void restoreAlarmVolumeAfterCall() {
+        if (audioManager == null || savedAlarmVolume < 0) {
+            savedAlarmVolume = -1;
+            return;
+        }
+        try {
+            audioManager.setStreamVolume(AudioManager.STREAM_ALARM, savedAlarmVolume, 0);
+        } catch (Exception ignored) {}
+        savedAlarmVolume = -1;
+    }
+
+    private void applyTtsAudioAttributes(boolean useCallAlarmStream) {
+        if (textToSpeech == null) return;
+        try {
+            if (useCallAlarmStream && callTtsAudioAttributes != null) {
+                textToSpeech.setAudioAttributes(callTtsAudioAttributes);
+            } else if (!useCallAlarmStream && defaultTtsAudioAttributes != null) {
+                textToSpeech.setAudioAttributes(defaultTtsAudioAttributes);
+            }
+        } catch (Exception ignored) {}
+    }
+
     private void handleIncomingCallState(String state, String rawNumber) {
         if (state == null) return;
         String num = rawNumber != null ? rawNumber.trim() : "";
 
         if (TelephonyManager.EXTRA_STATE_RINGING.equals(state)) {
-            String resolvedName = !num.isEmpty() ? CallUtil.lookupCallerName(this, num) : "";
             long now = System.currentTimeMillis();
             if (callRinging && (now - lastRingingHandledAt) < 12000) {
-                if (currentCallerNumber.isEmpty() && !num.isEmpty()) {
-                    currentCallerNumber = num;
-                    currentCallerName = !resolvedName.isEmpty() ? resolvedName : num;
-                    updateNotification("Incoming call: " + currentCallerName);
+                refreshCallerIdentity(num);
+                String updatedCaller = getDisplayCaller();
+                updateNotification("Incoming call: " + updatedCaller);
+                if (!pendingCallAnnounce
+                        && "unknown caller".equals(announcedCallerName)
+                        && !"unknown caller".equals(updatedCaller)
+                        && !isSpeaking) {
+                    announcedCallerName = updatedCaller;
+                    speakCallPrompt("Call is from " + updatedCaller + ".", false, false, true);
                 }
                 return;
             }
@@ -1395,49 +1525,64 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             callRinging = true;
             callActiveOffhook = false;
             lastRingingHandledAt = now;
-            currentCallerNumber = num;
-            currentCallerName = !resolvedName.isEmpty()
-                    ? resolvedName
-                    : (!num.isEmpty() ? num : "unknown caller");
+            currentCallerNumber = "";
+            currentCallerName = "";
+            announcedCallerName = "";
+            lastReceptionistSpoken = "";
+            lastCallerCapturedText = "";
+            receptionistMicBlocked = false;
+            pendingCallAnnounce = true;
 
+            refreshCallerIdentity(num);
+            String initialCaller = getDisplayCaller();
+            updateNotification("Incoming call: " + initialCaller);
+
+            handler.removeCallbacks(announceIncomingCallRunnable);
             handler.removeCallbacks(autoReceptionistRunnable);
             handler.removeCallbacks(receptionistSilenceTimeoutRunnable);
-
-            if (autoReceptionistEnabled) {
-                updateNotification("Auto-receptionist: " + currentCallerName);
-                speak("Incoming call from " + currentCallerName + ". Answering shortly.", true, false);
-                handler.postDelayed(autoReceptionistRunnable, 3800);
-            } else {
-                updateNotification("Incoming call: " + currentCallerName);
-                speak("Incoming call from " + currentCallerName
-                        + ". Say answer, speaker, decline, or take this call.", true, false);
-            }
+            handler.postDelayed(announceIncomingCallRunnable, 650);
             return;
         }
 
         if (TelephonyManager.EXTRA_STATE_OFFHOOK.equals(state)) {
+            handler.removeCallbacks(announceIncomingCallRunnable);
             handler.removeCallbacks(autoReceptionistRunnable);
+            pendingCallAnnounce = false;
             callRinging = false;
             callActiveOffhook = true;
 
             if (receptionistSessionActive) {
-                updateNotification("Receptionist active: " + getDisplayCaller());
+                refreshCallerIdentity("");
+                String caller = getDisplayCaller();
+                String greetingTarget = !"unknown caller".equals(caller) ? caller : "";
+                updateNotification("Receptionist active: " + caller);
+                boostAlarmVolumeForCall();
                 CallUtil.setSpeakerphone(this, true);
                 handler.postDelayed(() -> {
                     if (receptionistSessionActive && callActiveOffhook) {
                         CallUtil.setSpeakerphone(this, true);
                     }
-                }, 550);
+                }, 350);
+                handler.postDelayed(() -> {
+                    if (receptionistSessionActive && callActiveOffhook) {
+                        CallUtil.setSpeakerphone(this, true);
+                    }
+                }, 850);
                 handler.postDelayed(() -> {
                     if (receptionistSessionActive && callActiveOffhook) {
                         CallUtil.setSpeakerphone(this, true);
                         receptionistTurn = 0;
-                        speakReceptionistLine(
-                                "Hello, Rakesh is busy right now. I am Vamshi, his assistant. Can I take a message for him?",
-                                true,
-                                false);
+                        String greet = greetingTarget.isEmpty()
+                                ? "Hello, Rakesh is busy right now and cannot take your call. Please tell me your message, or he will call you back soon."
+                                : "Hello " + greetingTarget + ", Rakesh is busy right now and cannot take your call. Please tell me your message, or he will call you back soon.";
+                        speakCallPrompt(greet, true, false, false);
                     }
-                }, 1150);
+                }, 1350);
+                handler.postDelayed(() -> {
+                    if (receptionistSessionActive && callActiveOffhook) {
+                        CallUtil.setSpeakerphone(this, true);
+                    }
+                }, 2200);
             } else {
                 clearListeningCallbacks();
                 destroyRecognizerSafely();
@@ -1447,8 +1592,10 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         }
 
         if (TelephonyManager.EXTRA_STATE_IDLE.equals(state)) {
+            handler.removeCallbacks(announceIncomingCallRunnable);
             handler.removeCallbacks(autoReceptionistRunnable);
             handler.removeCallbacks(receptionistSilenceTimeoutRunnable);
+            pendingCallAnnounce = false;
             boolean wasReceptionist = receptionistSessionActive;
 
             callRinging = false;
@@ -1462,16 +1609,35 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             destroyRecognizerSafely();
 
             if (wasReceptionist) {
-                CallUtil.setSpeakerphone(this, false);
-                String summary = lastMissedCallerSummary;
+                refreshCallerIdentity("");
+                String caller = getDisplayCaller();
+                String callerReply = lastCallerCapturedText;
+                boolean blocked = receptionistMicBlocked;
+                lastCallerCapturedText = "";
+                lastReceptionistSpoken = "";
                 lastMissedCallerSummary = "";
-                if (summary != null && !summary.isEmpty()) {
-                    handler.postDelayed(() -> speak("Call ended, sir. " + summary, listeningEnabled, true), 900);
-                } else if (listeningEnabled && !micPausedByUi) {
+                receptionistMicBlocked = false;
+
+                restoreAlarmVolumeAfterCall();
+                applyTtsAudioAttributes(false);
+                CallUtil.setSpeakerphone(this, false);
+                VamshiNotificationListenerService.clearRecentCallerName();
+
+                final String summary;
+                if (!callerReply.isEmpty()) {
+                    summary = "Call from " + caller + " ended. I answered and told them you are busy. "
+                            + caller + " said: " + callerReply;
+                } else if (blocked) {
+                    summary = "Call from " + caller + " ended. I answered on speakerphone and told them you are busy and will call back soon. Your phone blocked listening to their reply during the call.";
+                } else {
+                    summary = "Call from " + caller + " ended. I answered on speakerphone and told them you are busy, and no reply was captured.";
+                }
+                handler.postDelayed(() -> speak(summary, listeningEnabled, true), 1100);
+            } else {
+                VamshiNotificationListenerService.clearRecentCallerName();
+                if (listeningEnabled && !micPausedByUi) {
                     scheduleRecreateAndListen(1000);
                 }
-            } else if (listeningEnabled && !micPausedByUi) {
-                scheduleRecreateAndListen(1000);
             }
         }
     }
@@ -1506,7 +1672,9 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     }
 
     private void answerActiveCall(boolean onSpeaker) {
+        handler.removeCallbacks(announceIncomingCallRunnable);
         handler.removeCallbacks(autoReceptionistRunnable);
+        pendingCallAnnounce = false;
         receptionistSessionActive = false;
         boolean ok = CallUtil.answerCall(this);
         if (!ok) {
@@ -1523,9 +1691,12 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     }
 
     private void declineActiveCall(String busyMessage) {
+        handler.removeCallbacks(announceIncomingCallRunnable);
         handler.removeCallbacks(autoReceptionistRunnable);
+        pendingCallAnnounce = false;
         receptionistSessionActive = false;
         awaitingReceptionistSpeech = false;
+        refreshCallerIdentity("");
         String numToText = currentCallerNumber;
         String nameLabel = getDisplayCaller();
         boolean ok = CallUtil.endCall(this);
@@ -1549,15 +1720,21 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     }
 
     private void startSpeakerphoneReceptionist() {
+        handler.removeCallbacks(announceIncomingCallRunnable);
         handler.removeCallbacks(autoReceptionistRunnable);
+        pendingCallAnnounce = false;
         if (!callRinging && !callActiveOffhook) {
             speak("There is no incoming call right now, sir. Say turn on call receptionist if you want me to handle future calls automatically.",
                     listeningEnabled, true);
             return;
         }
+        refreshCallerIdentity("");
         receptionistSessionActive = true;
         receptionistTurn = 0;
         lastMissedCallerSummary = "";
+        lastCallerCapturedText = "";
+        lastReceptionistSpoken = "";
+        receptionistMicBlocked = false;
         if (callRinging) {
             boolean ok = CallUtil.answerCall(this);
             if (!ok) {
@@ -1568,15 +1745,18 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             }
             callRinging = false;
         } else if (callActiveOffhook) {
+            String caller = getDisplayCaller();
+            String greetingTarget = !"unknown caller".equals(caller) ? caller : "";
+            boostAlarmVolumeForCall();
             CallUtil.setSpeakerphone(this, true);
-            speakReceptionistLine(
-                    "Hello, Rakesh is busy right now. I am Vamshi, his assistant. Can I take a message for him?",
-                    true,
-                    false);
+            String greet = greetingTarget.isEmpty()
+                    ? "Hello, Rakesh is busy right now and cannot take your call. Please tell me your message, or he will call you back soon."
+                    : "Hello " + greetingTarget + ", Rakesh is busy right now and cannot take your call. Please tell me your message, or he will call you back soon.";
+            speakCallPrompt(greet, true, false, false);
         }
     }
 
-    private void speakReceptionistLine(String text, boolean listenAfter, boolean endCallAfter) {
+    private void speakCallPrompt(String text, boolean listenAfter, boolean endCallAfter, boolean isRingingPrompt) {
         if (text == null || text.trim().isEmpty()) {
             if (endCallAfter) CallUtil.endCall(this);
             return;
@@ -1587,20 +1767,26 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         if (jarvisVoicePlayer != null) {
             jarvisVoicePlayer.stop();
         }
-        final String utteranceId = "vamshi_recep_" + System.currentTimeMillis();
+        final String prefix = isRingingPrompt ? "vamshi_ring_" : "vamshi_recep_";
+        final String utteranceId = prefix + System.currentTimeMillis();
         activeUtteranceId = utteranceId;
         isSpeaking = true;
         restartAfterSpeech = false;
         keepConversationAfterSpeech = false;
-        receptionistListenAfterSpeech = listenAfter;
-        receptionistEndAfterSpeech = endCallAfter;
+        if (!isRingingPrompt) {
+            lastReceptionistSpoken = text;
+            receptionistListenAfterSpeech = listenAfter;
+            receptionistEndAfterSpeech = endCallAfter;
+        }
         handler.removeCallbacks(speechTimeoutRunnable);
         handler.postDelayed(speechTimeoutRunnable, 15000);
-        speakWithLocalTts(text, utteranceId);
+        speakWithLocalTts(text, utteranceId, true);
     }
 
     private void handleReceptionistCallerUtterance(String callerText) {
+        refreshCallerIdentity("");
         String callerLabel = getDisplayCaller();
+        lastCallerCapturedText = callerText;
         lastMissedCallerSummary = callerLabel + " said: " + callerText;
 
         new Thread(() -> {
@@ -1650,7 +1836,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             handler.post(() -> {
                 if (!receptionistSessionActive || !callActiveOffhook) return;
                 receptionistTurn++;
-                speakReceptionistLine(finalReply, !finalDone, finalDone);
+                speakCallPrompt(finalReply, !finalDone, finalDone, false);
             });
         }).start();
     }
@@ -1697,13 +1883,13 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             jarvisVoicePlayer.speak(
                     text,
                     () -> onSpeechFinished(utteranceId),
-                    () -> speakWithLocalTts(text, utteranceId));
+                    () -> speakWithLocalTts(text, utteranceId, false));
         } else {
-            speakWithLocalTts(text, utteranceId);
+            speakWithLocalTts(text, utteranceId, false);
         }
     }
 
-    private void speakWithLocalTts(String text, String utteranceId) {
+    private void speakWithLocalTts(String text, String utteranceId, boolean useCallAlarmStream) {
         if (!activeUtteranceId.equals(utteranceId)) {
             return;
         }
@@ -1712,10 +1898,16 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             onSpeechFinished(utteranceId);
             return;
         }
+        applyTtsAudioAttributes(useCallAlarmStream);
+        Bundle params = null;
+        if (useCallAlarmStream) {
+            params = new Bundle();
+            params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_ALARM);
+        }
         int result = textToSpeech.speak(
                 text,
                 TextToSpeech.QUEUE_FLUSH,
-                null,
+                params,
                 utteranceId);
         if (result != TextToSpeech.SUCCESS) {
             onSpeechFinished(utteranceId);
@@ -1733,12 +1925,16 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             if (hardwareMicLocked || receptionistMicRetryCount >= 1) {
                 awaitingReceptionistSpeech = false;
                 handler.removeCallbacks(receptionistSilenceTimeoutRunnable);
-                lastMissedCallerSummary = "I answered " + getDisplayCaller()
-                        + "'s call on speakerphone and asked them to expect a callback.";
-                speakReceptionistLine(
-                        "Hi, Rakesh cannot come to the phone right now and will call you back soon. Goodbye.",
-                        false,
-                        true);
+                receptionistMicBlocked = hardwareMicLocked;
+                handler.postDelayed(() -> {
+                    if (receptionistSessionActive && callActiveOffhook) {
+                        speakCallPrompt(
+                                "I have noted your call. Rakesh will call you back soon. Goodbye.",
+                                false,
+                                true,
+                                false);
+                    }
+                }, 1200);
                 return;
             }
             receptionistMicRetryCount++;
@@ -1756,7 +1952,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                 || error == SpeechRecognizer.ERROR_CLIENT
                 || error == SpeechRecognizer.ERROR_AUDIO
                 || error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
-            scheduleRecreateAndListen(1200);
+            scheduleRecreateAndListen(callRinging ? 650 : 1200);
         } else {
             restartListeningSoon();
         }
@@ -1792,6 +1988,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             handler.removeCallbacksAndMessages(null);
         }
         if (receptionistSessionActive) {
+            restoreAlarmVolumeAfterCall();
             CallUtil.setSpeakerphone(this, false);
         }
         if (wakeLock != null && wakeLock.isHeld()) {
