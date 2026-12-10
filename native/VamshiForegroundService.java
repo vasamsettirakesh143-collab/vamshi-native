@@ -157,7 +157,11 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             }
         }
     };
-
+  private final Runnable listenWatchdogRunnable = () -> {
+        if ((listeningEnabled || callRinging) && !micPausedByUi && !isSpeaking && !isMediaOrCallActive()) {
+            initSpeechRecognizer();
+        }
+    };
     private final Runnable autoReceptionistRunnable = () -> {
         if (callRinging && autoReceptionistEnabled) {
             startSpeakerphoneReceptionist();
