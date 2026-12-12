@@ -57,7 +57,18 @@
             android:layout_weight="1"
             android:layout_margin="3dp"
             android:text="Screen Eye"
-            android:textSize="11sp"
+            android:textSize="10sp"
+            android:textColor="#FF5252"
+            android:backgroundTint="#1A0000" />
+
+        <Button
+            android:id="@+id/btnSystemAccess"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:layout_margin="3dp"
+            android:text="Files &amp; Sys"
+            android:textSize="10sp"
             android:textColor="#FF5252"
             android:backgroundTint="#1A0000" />
     </LinearLayout>
