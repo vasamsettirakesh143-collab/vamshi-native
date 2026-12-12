@@ -79,6 +79,7 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
     private ActivityResultLauncher<Intent> screenCaptureLauncher;
     private SpeechRecognizer speechRecognizer;
     private boolean micActive = false;
+    private String lastUserPrompt = "";
 
     private static class HttpResult {
         final int statusCode;
@@ -150,6 +151,11 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             if (btnScreenShare != null) {
                 refreshScreenShareButton();
                 btnScreenShare.setOnClickListener(v -> toggleScreenShare());
+            }
+
+            Button btnSystemAccess = findViewById(R.id.btnSystemAccess);
+            if (btnSystemAccess != null) {
+                btnSystemAccess.setOnClickListener(v -> showSystemAccessDialog());
             }
 
             requestNeededPermissions();
@@ -338,6 +344,7 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
         if (text.isEmpty()) return;
 
         messageInput.setText("");
+        lastUserPrompt = text;
         appendMessage(text, true);
         setStatus("Thinking...", 0xFFFFD54F);
         askBackend(text);
@@ -371,6 +378,11 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             try {
                 JSONObject body = new JSONObject();
                 body.put("message", message);
+                body.put("capabilities", "full_agent_v3");
+                body.put("phoneState", "screenEye=" + JarvisScreenProjectionHelper.isActive()
+                        + ", accessibility=" + VamshiAccessibilityService.isRunning()
+                        + ", storageAccess=" + FileControlHelper.hasStorageAccess(this)
+                        + ", writeSettings=" + DeviceControlHelper.canWriteSystemSettings(this));
 
                 HttpResult result = postJson(ASSIST_URL, body);
                 JSONObject respJson = result.body.isEmpty() ? null : new JSONObject(result.body);
@@ -379,10 +391,13 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
                     reply = respJson != null
                             ? extractReply(respJson)
                             : "Backend returned error code " + result.statusCode;
-                } else if (respJson != null && respJson.has("action") && !respJson.isNull("action")) {
-                    actionJson = respJson.getJSONObject("action").toString();
                 } else if (respJson != null) {
-                    reply = extractReply(respJson);
+                    if (respJson.has("action") && !respJson.isNull("action")) {
+                        actionJson = respJson.getJSONObject("action").toString();
+                    }
+                    if (respJson.has("reply") && !respJson.isNull("reply")) {
+                        reply = extractReply(respJson);
+                    }
                 } else {
                     reply = "Sorry, I could not get a reply.";
                 }
@@ -399,16 +414,18 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
 
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
+                if (finalReply != null && !finalReply.isEmpty()) {
+                    appendMessage(finalReply, false);
+                }
                 if (finalAction != null) {
                     runAiAction(finalAction);
-                } else {
-                    appendMessage(finalReply != null ? finalReply : "Sorry, I could not get a reply.", false);
+                } else if (finalReply == null || finalReply.isEmpty()) {
+                    appendMessage("Sorry, I could not get a reply.", false);
                 }
                 setStatus("Ready", 0xFF8BC34A);
             });
         }).start();
     }
-
     @SuppressWarnings("deprecation")
     private void captureAndAskVision(String message) {
         setStatus("Looking...", 0xFFFFD54F);
@@ -611,6 +628,8 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             intent.putExtra("ai_message", msg);
             intent.putExtra("ai_app", appName);
             intent.putExtra("ai_destination", destination);
+            intent.putExtra("ai_action_json", actionJson);
+            intent.putExtra("ai_prompt", lastUserPrompt);
             ContextCompat.startForegroundService(this, intent);
         } catch (Exception e) {
             appendMessage("Action error: " + e.getClass().getSimpleName(), false);
@@ -720,6 +739,7 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
         String heard = matches.get(0);
         stopMic(false);
 
+        lastUserPrompt = heard;
         appendMessage(heard, true);
         setStatus("Thinking...", 0xFFFFD54F);
         askBackend(heard);
@@ -738,6 +758,34 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
     @Override public void onEndOfSpeech() {}
     @Override public void onPartialResults(Bundle partialResults) {}
     @Override public void onEvent(int eventType, Bundle params) {}
+
+    private void showSystemAccessDialog() {
+        boolean filesOk = FileControlHelper.hasStorageAccess(this);
+        boolean sysOk = DeviceControlHelper.canWriteSystemSettings(this);
+        boolean dndOk = DeviceControlHelper.hasDndPolicyAccess(this);
+
+        String[] items = new String[]{
+                (filesOk ? "✓ " : "○ ") + "All Files Access (create/read/delete files)",
+                (sysOk ? "✓ " : "○ ") + "Modify System Settings (brightness/rotate)",
+                (dndOk ? "✓ " : "○ ") + "Do Not Disturb Access (silent ringer mode)"
+        };
+
+        new AlertDialog.Builder(this)
+                .setTitle("Vamshi Phone Body Permissions")
+                .setItems(items, (dialog, which) -> {
+                    if (which == 0) {
+                        if (!FileControlHelper.openStoragePermissionSettings(this)) {
+                            Toast.makeText(this, "Storage permission already handled below Android 11", Toast.LENGTH_SHORT).show();
+                        }
+                    } else if (which == 1) {
+                        DeviceControlHelper.openWriteSettingsPermission(this);
+                    } else if (which == 2) {
+                        DeviceControlHelper.openDndPolicySettings(this);
+                    }
+                })
+                .setPositiveButton("Close", null)
+                .show();
+    }
 
     private void toggleScreenShare() {
         if (JarvisScreenProjectionHelper.isActive()) {
