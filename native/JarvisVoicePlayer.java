@@ -21,8 +21,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class JarvisVoicePlayer {
 
     private static final String TAG = "JarvisVoicePlayer";
-    private static final int CONNECT_TIMEOUT_MS = 7000;
-    private static final int READ_TIMEOUT_MS = 12000;
+    private static final int CONNECT_TIMEOUT_MS = 10000;
+    private static final int READ_TIMEOUT_MS = 18000;
 
     private final Context appContext;
     private final String ttsUrl;
@@ -41,8 +41,22 @@ public class JarvisVoicePlayer {
 
     public void setVoice(String voice) {
         if (voice != null && !voice.trim().isEmpty()) {
-            this.voice = voice.trim().toLowerCase();
+            this.voice = voice.trim();
         }
+    }
+
+    public void prewarmCommonPhrases() {
+        final String v = this.voice;
+        String[] phrases = new String[]{"Yes, sir?", "On it, Rakesh."};
+        Thread t = new Thread(() -> {
+            for (String p : phrases) {
+                File cache = getPermanentCacheFile(v, p);
+                if (cache.exists() && cache.length() > 500) continue;
+                downloadTtsToFile(p, v, cache, -1);
+            }
+        }, "vamshi-tts-prewarm");
+        t.setDaemon(true);
+        t.start();
     }
 
     public void speak(final String text, final Runnable onComplete, final Runnable onFallback) {
@@ -54,94 +68,101 @@ public class JarvisVoicePlayer {
             return;
         }
 
+        final String trimmed = text.trim();
+        final String currentVoice = this.voice;
+
+        File permCache = getPermanentCacheFile(currentVoice, trimmed);
+        if (permCache.exists() && permCache.length() > 500) {
+            mainHandler.post(() -> playFile(token, permCache, false, onComplete, onFallback));
+            return;
+        }
+
         Thread worker = new Thread(() -> {
-            HttpURLConnection conn = null;
-            File outFile = null;
-            try {
-                URL url = new URL(ttsUrl);
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestMethod("POST");
-                conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-                conn.setReadTimeout(READ_TIMEOUT_MS);
-                conn.setDoOutput(true);
-                conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-
-                JSONObject payload = new JSONObject();
-                payload.put("text", text);
-                payload.put("voice", voice);
-
-                byte[] body = payload.toString().getBytes(StandardCharsets.UTF_8);
-                try (OutputStream os = conn.getOutputStream()) {
-                    os.write(body);
-                    os.flush();
-                }
-
-                int code = conn.getResponseCode();
-                if (code != HttpURLConnection.HTTP_OK) {
-                    Log.w(TAG, "TTS HTTP " + code + " -> fallback");
-                    if (isCurrent(token)) {
-                        postOnMain(onFallback);
-                    }
-                    return;
-                }
-
-                String contentType = conn.getContentType();
-                String ext = (contentType != null && contentType.toLowerCase().contains("wav"))
-                        ? ".wav"
-                        : ".mp3";
-
-                outFile = new File(appContext.getCacheDir(), "vamshi_tts_" + token + ext);
-                try (InputStream is = conn.getInputStream();
-                     FileOutputStream fos = new FileOutputStream(outFile)) {
-                    byte[] buf = new byte[8192];
-                    int read;
-                    while ((read = is.read(buf)) != -1) {
-                        if (!isCurrent(token)) {
-                            deleteQuietly(outFile);
-                            return;
-                        }
-                        fos.write(buf, 0, read);
-                    }
-                    fos.flush();
-                }
-
-                if (!isCurrent(token)) {
-                    deleteQuietly(outFile);
-                    return;
-                }
-
-                if (outFile.length() < 100) {
-                    Log.w(TAG, "TTS audio too small -> fallback");
-                    deleteQuietly(outFile);
-                    postOnMain(onFallback);
-                    return;
-                }
-
-                final File readyFile = outFile;
-                mainHandler.post(() -> playFile(token, readyFile, onComplete, onFallback));
-            } catch (Exception e) {
-                Log.w(TAG, "Neural TTS failed, falling back: " + e.getMessage());
+            File outFile = new File(appContext.getCacheDir(), "vamshi_tts_" + token + ".mp3");
+            boolean ok = downloadTtsToFile(trimmed, currentVoice, outFile, token);
+            if (!ok) {
                 deleteQuietly(outFile);
                 if (isCurrent(token)) {
                     postOnMain(onFallback);
                 }
-            } finally {
-                if (conn != null) {
-                    conn.disconnect();
-                }
+                return;
             }
+            if (!isCurrent(token)) {
+                deleteQuietly(outFile);
+                return;
+            }
+            mainHandler.post(() -> playFile(token, outFile, true, onComplete, onFallback));
         }, "vamshi-tts-" + token);
         worker.setDaemon(true);
         worker.start();
     }
 
-    private void playFile(final int token, final File file, final Runnable onComplete, final Runnable onFallback) {
+    private boolean downloadTtsToFile(String text, String voiceName, File destFile, int token) {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(ttsUrl);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+
+            JSONObject payload = new JSONObject();
+            payload.put("text", text);
+            payload.put("voice", voiceName);
+            byte[] body = payload.toString().getBytes(StandardCharsets.UTF_8);
+
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(body);
+                os.flush();
+            }
+
+            int code = conn.getResponseCode();
+            if (code != HttpURLConnection.HTTP_OK) {
+                Log.w(TAG, "TTS HTTP " + code);
+                return false;
+            }
+
+            try (InputStream is = conn.getInputStream();
+                 FileOutputStream fos = new FileOutputStream(destFile)) {
+                byte[] buf = new byte[8192];
+                int read;
+                while ((read = is.read(buf)) != -1) {
+                    if (token >= 0 && !isCurrent(token)) {
+                        return false;
+                    }
+                    fos.write(buf, 0, read);
+                }
+                fos.flush();
+            }
+            return destFile.length() >= 100;
+        } catch (Exception e) {
+            Log.w(TAG, "Neural TTS download failed: " + e.getMessage());
+            return false;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private File getPermanentCacheFile(String v, String text) {
+        String key = (v + "_" + text.toLowerCase()).replaceAll("[^a-z0-9_]", "");
+        if (key.length() > 48) key = key.substring(0, 48);
+        return new File(appContext.getCacheDir(), "perm_tts_" + key + ".mp3");
+    }
+
+    private void playFile(
+            final int token,
+            final File file,
+            final boolean deleteWhenDone,
+            final Runnable onComplete,
+            final Runnable onFallback) {
         if (!isCurrent(token)) {
-            deleteQuietly(file);
+            if (deleteWhenDone) deleteQuietly(file);
             return;
         }
-
         stopPlayerOnly();
+
         MediaPlayer mp = new MediaPlayer();
         try {
             mp.setAudioAttributes(new AudioAttributes.Builder()
@@ -149,41 +170,30 @@ public class JarvisVoicePlayer {
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build());
             mp.setDataSource(file.getAbsolutePath());
-
             mp.setOnCompletionListener(player -> {
-                cleanupSpecific(player, file);
-                if (isCurrent(token)) {
-                    postOnMain(onComplete);
-                }
+                cleanupSpecific(player, deleteWhenDone ? file : null);
+                if (isCurrent(token)) postOnMain(onComplete);
             });
-
             mp.setOnErrorListener((player, what, extra) -> {
-                Log.w(TAG, "MediaPlayer error " + what + "/" + extra + " -> fallback");
-                cleanupSpecific(player, file);
-                if (isCurrent(token)) {
-                    postOnMain(onFallback);
-                }
+                cleanupSpecific(player, deleteWhenDone ? file : null);
+                if (isCurrent(token)) postOnMain(onFallback);
                 return true;
             });
 
             synchronized (lock) {
                 if (!isCurrent(token)) {
                     mp.release();
-                    deleteQuietly(file);
+                    if (deleteWhenDone) deleteQuietly(file);
                     return;
                 }
                 activePlayer = mp;
-                activeFile = file;
+                activeFile = deleteWhenDone ? file : null;
             }
-
             mp.prepare();
             mp.start();
         } catch (Exception e) {
-            Log.w(TAG, "Playback error -> fallback: " + e.getMessage());
-            cleanupSpecific(mp, file);
-            if (isCurrent(token)) {
-                postOnMain(onFallback);
-            }
+            cleanupSpecific(mp, deleteWhenDone ? file : null);
+            if (isCurrent(token)) postOnMain(onFallback);
         }
     }
 
@@ -215,12 +225,8 @@ public class JarvisVoicePlayer {
 
     private void cleanupSpecific(MediaPlayer player, File file) {
         synchronized (lock) {
-            if (activePlayer == player) {
-                activePlayer = null;
-            }
-            if (activeFile == file) {
-                activeFile = null;
-            }
+            if (activePlayer == player) activePlayer = null;
+            if (activeFile == file) activeFile = null;
         }
         releasePlayer(player);
         deleteQuietly(file);
@@ -229,15 +235,11 @@ public class JarvisVoicePlayer {
     private void releasePlayer(MediaPlayer mp) {
         if (mp == null) return;
         try {
-            if (mp.isPlaying()) {
-                mp.stop();
-            }
-        } catch (Exception ignored) {
-        }
+            if (mp.isPlaying()) mp.stop();
+        } catch (Exception ignored) {}
         try {
             mp.release();
-        } catch (Exception ignored) {
-        }
+        } catch (Exception ignored) {}
     }
 
     private void deleteQuietly(File file) {
@@ -245,8 +247,7 @@ public class JarvisVoicePlayer {
             try {
                 //noinspection ResultOfMethodCallIgnored
                 file.delete();
-            } catch (Exception ignored) {
-            }
+            } catch (Exception ignored) {}
         }
     }
 
