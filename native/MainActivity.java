@@ -2,7 +2,10 @@ package com.vamshi.ai;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
@@ -80,6 +83,7 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
     private SpeechRecognizer speechRecognizer;
     private boolean micActive = false;
     private String lastUserPrompt = "";
+    private BroadcastReceiver actionResultReceiver;
 
     private static class HttpResult {
         final int statusCode;
@@ -157,6 +161,23 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             if (btnSystemAccess != null) {
                 btnSystemAccess.setOnClickListener(v -> showSystemAccessDialog());
             }
+
+            actionResultReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (intent == null) return;
+                    String resultText = intent.getStringExtra("result_text");
+                    if (resultText != null && !resultText.trim().isEmpty()) {
+                        appendMessage(resultText.trim(), false);
+                        setStatus("Ready", 0xFF8BC34A);
+                    }
+                }
+            };
+            ContextCompat.registerReceiver(
+                    this,
+                    actionResultReceiver,
+                    new IntentFilter(VamshiForegroundService.ACTION_RESULT_BROADCAST),
+                    ContextCompat.RECEIVER_NOT_EXPORTED);
 
             requestNeededPermissions();
             startBackgroundService();
@@ -308,7 +329,7 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
         if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             needed.add(Manifest.permission.POST_NOTIFICATIONS);
         }
-      if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
             needed.add(Manifest.permission.READ_PHONE_STATE);
         }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
@@ -492,7 +513,6 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
                 Bitmap bitmap = scaleBitmapIfNeeded(rawBitmap, MAX_VISION_DIMENSION);
                 ByteArrayOutputStream baos = new ByteArrayOutputStream();
                 bitmap.compress(Bitmap.CompressFormat.JPEG, 80, baos);
-
                 if (bitmap != rawBitmap) {
                     rawBitmap.recycle();
                 }
@@ -630,6 +650,7 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             intent.putExtra("ai_destination", destination);
             intent.putExtra("ai_action_json", actionJson);
             intent.putExtra("ai_prompt", lastUserPrompt);
+            intent.putExtra("from_chat_ui", true);
             ContextCompat.startForegroundService(this, intent);
         } catch (Exception e) {
             appendMessage("Action error: " + e.getClass().getSimpleName(), false);
@@ -829,6 +850,12 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
 
     @Override
     protected void onDestroy() {
+        if (actionResultReceiver != null) {
+            try {
+                unregisterReceiver(actionResultReceiver);
+            } catch (Exception ignored) {}
+            actionResultReceiver = null;
+        }
         stopMic(false);
         super.onDestroy();
     }
