@@ -16,13 +16,18 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Locale;
 
 public class FileControlHelper {
 
     private static final int MAX_READ_BYTES = 16 * 1024;
     private static final int MAX_LIST_ITEMS = 35;
+    private static final int MAX_SEARCH_RESULTS = 25;
+    private static final int MAX_SEARCH_VISITED = 4000;
+    private static final int MAX_SEARCH_DEPTH = 5;
 
     public static boolean hasStorageAccess(Context context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -60,7 +65,7 @@ public class FileControlHelper {
         }
         String cleaned = cleanRelativePath(rawPath);
         if (cleaned.isEmpty()) {
-            return "Tell me the file path and name, like Documents slash notes.txt.";
+            cleaned = "Documents/notes.txt";
         }
         if (isBlockedPath(cleaned)) {
             return "For safety, I cannot modify Android or system folders.";
@@ -109,7 +114,7 @@ public class FileControlHelper {
 
         try {
             File root = Environment.getExternalStorageDirectory();
-            File target = resolveSafeFile(root, cleaned);
+            File target = resolveFileSmart(root, cleaned);
             if (target == null) {
                 return "That file path is invalid.";
             }
@@ -130,13 +135,13 @@ public class FileControlHelper {
                 return "I could not find " + cleaned + " on your phone.";
             }
             if (target.isDirectory()) {
-                return listFiles(context, cleaned);
+                return listFiles(context, makeRelativeDisplay(root, target));
             }
 
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            byte[] buf = new byte[2048];
-            int total = 0;
             try (FileInputStream fis = new FileInputStream(target)) {
+                byte[] buf = new byte[4096];
+                int total = 0;
                 int read;
                 while (total < MAX_READ_BYTES && (read = fis.read(buf, 0, Math.min(buf.length, MAX_READ_BYTES - total))) != -1) {
                     baos.write(buf, 0, read);
@@ -174,7 +179,7 @@ public class FileControlHelper {
 
         try {
             File root = Environment.getExternalStorageDirectory();
-            File dir = cleaned.isEmpty() ? root : resolveSafeFile(root, cleaned);
+            File dir = cleaned.isEmpty() ? root : resolveFileSmart(root, cleaned);
             if (dir == null || !dir.exists()) {
                 return "Folder not found: " + (cleaned.isEmpty() ? "Storage" : cleaned) + ".";
             }
@@ -184,7 +189,7 @@ public class FileControlHelper {
 
             File[] children = dir.listFiles();
             if (children == null || children.length == 0) {
-                return (cleaned.isEmpty() ? "Internal storage" : cleaned) + " is empty.";
+                return (cleaned.isEmpty() ? "Internal storage" : makeRelativeDisplay(root, dir)) + " is empty.";
             }
 
             Arrays.sort(children, (a, b) -> {
@@ -216,6 +221,83 @@ public class FileControlHelper {
         }
     }
 
+    public static String searchFiles(Context context, String rawQuery, String rawFolder) {
+        if (!hasStorageAccess(context)) {
+            openStoragePermissionSettings(context);
+            return "Please enable All Files Access for Vamshi in settings so I can search your phone files.";
+        }
+        String query = rawQuery == null ? "" : rawQuery.trim().toLowerCase(Locale.US);
+        String folder = cleanRelativePath(rawFolder);
+        if (query.isEmpty()) {
+            return listFiles(context, folder);
+        }
+        if (isBlockedPath(folder)) {
+            return "For safety, I stay out of Android system folders.";
+        }
+
+        try {
+            File root = Environment.getExternalStorageDirectory();
+            File startDir = folder.isEmpty() ? root : resolveFileSmart(root, folder);
+            if (startDir == null || !startDir.exists() || !startDir.isDirectory()) {
+                startDir = root;
+            }
+
+            String[] tokens = query.split("\\s+");
+            List<String> matches = new ArrayList<>();
+            int[] visited = new int[]{0};
+            searchRecursive(root, startDir, tokens, 0, visited, matches);
+
+            if (matches.isEmpty()) {
+                return "No files or folders matching \"" + rawQuery.trim() + "\" were found"
+                        + (folder.isEmpty() ? " on storage." : " in " + folder + ".");
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.append("SEARCH_RESULTS: Found ").append(matches.size())
+                    .append(matches.size() == 1 ? " match" : " matches")
+                    .append(" for \"").append(rawQuery.trim()).append("\": ");
+            for (int i = 0; i < matches.size(); i++) {
+                if (i > 0) sb.append(", ");
+                sb.append(matches.get(i));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "Could not search files: " + e.getClass().getSimpleName();
+        }
+    }
+
+    private static void searchRecursive(File root, File dir, String[] tokens, int depth, int[] visited, List<String> matches) {
+        if (dir == null || depth > MAX_SEARCH_DEPTH || matches.size() >= MAX_SEARCH_RESULTS || visited[0] >= MAX_SEARCH_VISITED) {
+            return;
+        }
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File f : children) {
+            if (matches.size() >= MAX_SEARCH_RESULTS || visited[0] >= MAX_SEARCH_VISITED) return;
+            visited[0]++;
+            String name = f.getName();
+            if (name.startsWith(".") || name.equalsIgnoreCase("Android")) continue;
+            String lower = name.toLowerCase(Locale.US);
+            boolean matched = true;
+            for (String tok : tokens) {
+                if (!tok.isEmpty() && !lower.contains(tok)) {
+                    matched = false;
+                    break;
+                }
+            }
+            if (matched) {
+                String rel = makeRelativeDisplay(root, f);
+                if (f.isDirectory()) {
+                    matches.add(rel + " (folder)");
+                } else {
+                    matches.add(rel + " (" + formatSize(f.length()) + ")");
+                }
+            }
+            if (f.isDirectory()) {
+                searchRecursive(root, f, tokens, depth + 1, visited, matches);
+            }
+        }
+    }
+
     public static String deleteFile(Context context, String rawPath) {
         if (!hasStorageAccess(context)) {
             openStoragePermissionSettings(context);
@@ -231,7 +313,7 @@ public class FileControlHelper {
 
         try {
             File root = Environment.getExternalStorageDirectory();
-            File target = resolveSafeFile(root, cleaned);
+            File target = resolveFileSmart(root, cleaned);
             if (target == null || !target.exists()) {
                 return "I could not find " + cleaned + " to delete.";
             }
@@ -248,6 +330,50 @@ public class FileControlHelper {
         }
     }
 
+    private static File resolveFileSmart(File root, String relPath) {
+        File direct = resolveSafeFile(root, relPath);
+        if (direct == null || direct.exists()) {
+            return direct;
+        }
+        String[] segments = relPath.split("/");
+        File cur = root;
+        for (int idx = 0; idx < segments.length; idx++) {
+            String seg = segments[idx];
+            if (seg.isEmpty()) continue;
+            File exactChild = new File(cur, seg);
+            if (exactChild.exists()) {
+                cur = exactChild;
+                continue;
+            }
+            File[] siblings = cur.listFiles();
+            File matched = null;
+            boolean isLast = (idx == segments.length - 1);
+            if (siblings != null) {
+                for (File s : siblings) {
+                    if (s.getName().equalsIgnoreCase(seg)) {
+                        matched = s;
+                        break;
+                    }
+                }
+                if (matched == null && isLast) {
+                    for (File s : siblings) {
+                        String sn = s.getName().toLowerCase(Locale.US);
+                        if (sn.equals(seg.toLowerCase(Locale.US) + ".txt")
+                                || sn.equals(seg.toLowerCase(Locale.US) + ".md")) {
+                            matched = s;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (matched == null) {
+                return direct;
+            }
+            cur = matched;
+        }
+        return resolveSafeFile(root, makeRelativeDisplay(root, cur));
+    }
+
     private static String cleanRelativePath(String rawPath) {
         if (rawPath == null) return "";
         String p = rawPath.trim().replace("\\", "/");
@@ -255,6 +381,11 @@ public class FileControlHelper {
         p = p.replaceFirst("^/sdcard/?", "");
         p = p.replaceAll("^/+|/+$", "");
         if (p.isEmpty()) return "";
+        String fullLower = p.toLowerCase(Locale.US);
+        if (fullLower.equals("storage") || fullLower.equals("internal storage")
+                || fullLower.equals("root") || fullLower.equals("files") || fullLower.equals("my files")) {
+            return "";
+        }
 
         String[] parts = p.split("/");
         if (parts.length > 0) {
