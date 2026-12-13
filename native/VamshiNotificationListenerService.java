@@ -12,18 +12,27 @@ import android.service.notification.StatusBarNotification;
 import android.speech.tts.TextToSpeech;
 
 import java.util.ArrayList;
+import java.util.LinkedList;
 import java.util.Locale;
 import java.util.regex.Pattern;
 
 public class VamshiNotificationListenerService extends NotificationListenerService {
 
     private static final long DEDUP_WINDOW_MS = 4000;
+    private static final int MAX_RECENT_NOTIFS = 10;
+
     private static final Pattern SENSITIVE_PATTERN = Pattern.compile(
             "\\b(otp|one[-\\s]?time\\s+password|verification\\s+code|security\\s+code"
                     + "|login\\s+code|auth\\s+code|passcode|cvv|mpin|upi\\s+pin"
                     + "|do\\s+not\\s+share)\\b",
             Pattern.CASE_INSENSITIVE);
 
+    private static final Pattern PROMO_PATTERN = Pattern.compile(
+            "\\b(sale|discount|offer|%\\s*off|cashback|win\\s+now|limited\\s+time"
+                    + "|subscribe|promo|coupon|deal\\s+of\\s+the\\s+day)\\b",
+            Pattern.CASE_INSENSITIVE);
+
+    private static final LinkedList<String> recentNotifications = new LinkedList<>();
     private static volatile String latestDialerCallerName = "";
     private static volatile long latestDialerCallerAt = 0L;
 
@@ -47,13 +56,36 @@ public class VamshiNotificationListenerService extends NotificationListenerServi
         latestDialerCallerAt = 0L;
     }
 
+    public static synchronized String getRecentNotificationsSummary() {
+        if (recentNotifications.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        int count = 0;
+        for (int i = recentNotifications.size() - 1; i >= 0 && count < 6; i--, count++) {
+            sb.append(recentNotifications.get(i)).append("; ");
+        }
+        return sb.toString().trim();
+    }
+
+    private static synchronized void recordNotification(String appLabel, String title, String text) {
+        String entry = appLabel + (title.isEmpty() ? "" : " (" + title + ")")
+                + (text.isEmpty() ? "" : ": " + text);
+        if (entry.length() > 140) entry = entry.substring(0, 140);
+        if (!recentNotifications.isEmpty() && entry.equals(recentNotifications.getLast())) {
+            return;
+        }
+        recentNotifications.addLast(entry);
+        while (recentNotifications.size() > MAX_RECENT_NOTIFS) {
+            recentNotifications.removeFirst();
+        }
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         textToSpeech = new TextToSpeech(this, status -> {
             if (status == TextToSpeech.SUCCESS && textToSpeech != null) {
-                textToSpeech.setLanguage(Locale.US);
+                textToSpeech.setLanguage(new Locale("en", "IN"));
                 ttsReady = true;
             }
         });
@@ -62,8 +94,6 @@ public class VamshiNotificationListenerService extends NotificationListenerServi
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
         if (sbn == null) return;
-
-        // Ignore our own "Listening for Vamshi..." notification.
         if (getPackageName().equals(sbn.getPackageName())) return;
 
         Notification notification = sbn.getNotification();
@@ -73,16 +103,10 @@ public class VamshiNotificationListenerService extends NotificationListenerServi
             return;
         }
 
-        // Ignore ongoing notifications (downloads, music bars, timers, system monitors).
         if (sbn.isOngoing()) return;
-
-        // Don't talk over active phone/VoIP calls.
         if (isInCall()) return;
-
-        // Ignore group summaries (e.g. "5 new messages") that duplicate individual alerts.
         if ((notification.flags & Notification.FLAG_GROUP_SUMMARY) != 0) return;
 
-        // Ignore media controls, progress bars, and low-level system status alerts.
         if (Notification.CATEGORY_TRANSPORT.equals(notification.category)
                 || Notification.CATEGORY_PROGRESS.equals(notification.category)
                 || Notification.CATEGORY_SYSTEM.equals(notification.category)
@@ -97,10 +121,8 @@ public class VamshiNotificationListenerService extends NotificationListenerServi
         CharSequence textChars = extras.getCharSequence(Notification.EXTRA_TEXT);
         String title = titleChars != null ? titleChars.toString().trim() : "";
         String text = textChars != null ? textChars.toString().trim() : "";
-
         if (title.isEmpty() && text.isEmpty()) return;
 
-        // Skip duplicate re-fires within 4 seconds.
         String key = sbn.getPackageName() + "|" + title + "|" + text;
         long now = System.currentTimeMillis();
         if (key.equals(lastSpokenKey) && (now - lastSpokenTime) < DEDUP_WINDOW_MS) {
@@ -111,8 +133,40 @@ public class VamshiNotificationListenerService extends NotificationListenerServi
 
         String appLabel = getAppLabel(sbn.getPackageName());
         String combined = title + " " + text;
+        boolean isSensitive = SENSITIVE_PATTERN.matcher(combined).find();
+        recordNotification(appLabel, title, isSensitive ? "[Sensitive OTP hidden]" : text);
+
+        // When Smart Notification Filtering is ON, skip marketing spam & low-priority noise.
+        if (JarvisPrefs.isSmartNotifsEnabled(this)) {
+            if (Notification.CATEGORY_PROMO.equals(notification.category)
+                    || Notification.CATEGORY_SOCIAL.equals(notification.category)
+                    || Notification.CATEGORY_RECOMMENDATION.equals(notification.category)
+                    || PROMO_PATTERN.matcher(combined).find()) {
+                return;
+            }
+            String pkgLower = sbn.getPackageName() != null
+                    ? sbn.getPackageName().toLowerCase(Locale.US)
+                    : "";
+            boolean importantApp = Notification.CATEGORY_MESSAGE.equals(notification.category)
+                    || Notification.CATEGORY_EMAIL.equals(notification.category)
+                    || Notification.CATEGORY_ALARM.equals(notification.category)
+                    || Notification.CATEGORY_REMINDER.equals(notification.category)
+                    || pkgLower.contains("whatsapp")
+                    || pkgLower.contains("messaging")
+                    || pkgLower.contains("mms")
+                    || pkgLower.contains("gmail")
+                    || pkgLower.contains("telegram")
+                    || pkgLower.contains("instagram")
+                    || pkgLower.contains("phonepe")
+                    || pkgLower.contains("gpay")
+                    || pkgLower.contains("paytm");
+            if (!importantApp && !isSensitive) {
+                return;
+            }
+        }
+
         String toSpeak;
-        if (SENSITIVE_PATTERN.matcher(combined).find()) {
+        if (isSensitive) {
             toSpeak = "Sensitive notification from " + appLabel + ". Content hidden.";
         } else {
             toSpeak = "Notification from " + appLabel;
@@ -121,12 +175,31 @@ public class VamshiNotificationListenerService extends NotificationListenerServi
         }
 
         if (textToSpeech != null && ttsReady) {
+            applyTtsLocale(toSpeak);
             textToSpeech.speak(
                     toSpeak,
                     TextToSpeech.QUEUE_ADD,
                     null,
                     "vamshi_notif_" + now);
         }
+    }
+
+    private void applyTtsLocale(String text) {
+        try {
+            boolean hasTelugu = text != null && text.matches(".*[\\u0C00-\\u0C7F].*");
+            String profile = JarvisPrefs.getVoiceProfile(this);
+            if (hasTelugu || profile.startsWith("telugu")) {
+                int res = textToSpeech.setLanguage(new Locale("te", "IN"));
+                if (res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED) {
+                    return;
+                }
+            }
+            if ("jarvis".equals(profile)) {
+                textToSpeech.setLanguage(Locale.UK);
+            } else {
+                textToSpeech.setLanguage(new Locale("en", "IN"));
+            }
+        } catch (Exception ignored) {}
     }
 
     @SuppressWarnings("deprecation")
@@ -138,6 +211,7 @@ public class VamshiNotificationListenerService extends NotificationListenerServi
         boolean isDialerPkg = pkg.contains("dialer")
                 || pkg.contains("incallui")
                 || pkg.contains("telecom");
+
         if (!isCallCategory && !isDialerPkg) {
             return false;
         }
@@ -145,7 +219,6 @@ public class VamshiNotificationListenerService extends NotificationListenerServi
         Bundle extras = notification.extras;
         if (extras != null) {
             String candidate = "";
-
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 try {
                     ArrayList<Person> people = extras.getParcelableArrayList(Notification.EXTRA_PEOPLE_LIST);
@@ -162,7 +235,6 @@ public class VamshiNotificationListenerService extends NotificationListenerServi
                     }
                 } catch (Exception ignored) {}
             }
-
             if (candidate.isEmpty()) {
                 String title = readExtraString(extras, Notification.EXTRA_TITLE);
                 if (isValidCallerHint(title)) {
