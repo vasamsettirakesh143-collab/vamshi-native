@@ -376,7 +376,6 @@ public class VamshiAccessibilityService extends AccessibilityService {
                 return;
             }
 
-
             /*
              * Another possible label used by some
              * keyboard / YouTube versions.
@@ -649,6 +648,11 @@ public class VamshiAccessibilityService extends AccessibilityService {
 
         if (focusedNode == null) {
             return false;
+        }
+
+        if (!focusedNode.isFocused()) {
+            focusedNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+            focusedNode.performAction(AccessibilityNodeInfo.ACTION_CLICK);
         }
 
         Bundle arguments =
