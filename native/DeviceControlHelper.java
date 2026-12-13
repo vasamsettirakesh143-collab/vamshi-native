@@ -317,6 +317,30 @@ public class DeviceControlHelper {
             }
             return "Could not open battery settings.";
         }
+        if (key.contains("hotspot") || key.contains("tether")) {
+            if (launchSettingsAction(context, Settings.ACTION_WIRELESS_SETTINGS)) {
+                return "Opening wireless and hotspot settings, sir.";
+            }
+            return "Could not open hotspot settings.";
+        }
+        if (key.contains("sound") || key.contains("audio")) {
+            if (launchSettingsAction(context, Settings.ACTION_SOUND_SETTINGS)) {
+                return "Opening sound settings, sir.";
+            }
+            return "Could not open sound settings.";
+        }
+        if (key.contains("storage")) {
+            if (launchSettingsAction(context, Settings.ACTION_INTERNAL_STORAGE_SETTINGS)) {
+                return "Opening storage settings, sir.";
+            }
+            return "Could not open storage settings.";
+        }
+        if (key.contains("accessibility")) {
+            if (launchSettingsAction(context, Settings.ACTION_ACCESSIBILITY_SETTINGS)) {
+                return "Opening accessibility settings, sir.";
+            }
+            return "Could not open accessibility settings.";
+        }
         if (key.contains("location") || key.contains("gps")) {
             if (launchSettingsAction(context, Settings.ACTION_LOCATION_SOURCE_SETTINGS)) {
                 return "Opening location settings, sir.";
