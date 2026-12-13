@@ -51,6 +51,7 @@ import java.util.regex.Pattern;
 
 public class VamshiForegroundService extends Service implements RecognitionListener {
 
+    public static final String ACTION_RESULT_BROADCAST = "com.vamshi.ai.ACTION_RESULT";
     private static final String CHANNEL_ID = "vamshi_service_channel";
     private static final int NOTIFICATION_ID = 1001;
     private static final int HTTP_TIMEOUT_MS = 45000;
@@ -94,6 +95,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     private boolean inConversationMode = false;
     private boolean keepConversationAfterSpeech = false;
     private String lastVoiceCommand = "";
+    private boolean currentActionFromChatUi = false;
 
     private boolean callRinging = false;
     private boolean callActiveOffhook = false;
@@ -157,11 +159,13 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             }
         }
     };
-  private final Runnable listenWatchdogRunnable = () -> {
+
+    private final Runnable listenWatchdogRunnable = () -> {
         if ((listeningEnabled || callRinging) && !micPausedByUi && !isSpeaking && !isMediaOrCallActive()) {
             initSpeechRecognizer();
         }
     };
+
     private final Runnable autoReceptionistRunnable = () -> {
         if (callRinging && autoReceptionistEnabled) {
             startSpeakerphoneReceptionist();
@@ -367,6 +371,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
 
         // Handle AI actions forwarded from MainActivity chat.
         if (intent != null && intent.hasExtra("ai_action_json")) {
+            currentActionFromChatUi = intent.getBooleanExtra("from_chat_ui", false);
             String promptExtra = safeExtra(intent, "ai_prompt");
             if (!promptExtra.isEmpty()) {
                 lastVoiceCommand = promptExtra;
@@ -378,6 +383,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             }
         }
         if (intent != null && intent.hasExtra("ai_type")) {
+            currentActionFromChatUi = intent.getBooleanExtra("from_chat_ui", false);
             String type = intent.getStringExtra("ai_type");
             if (type != null && !type.isEmpty()) {
                 String contact = safeExtra(intent, "ai_contact");
@@ -535,7 +541,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             handler.removeCallbacks(conversationTimeoutRunnable);
         }
     }
-
     private boolean isConversationExitPhrase(String text) {
         if (text == null) return false;
         String t = text.toLowerCase(Locale.US).replaceAll("[^a-z\\s']", "").trim();
@@ -710,6 +715,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             scheduleRecreateAndListen(1500);
         }
     }
+
     private void scheduleListening(long delayMillis) {
         boolean allowForceListen = callRinging || (receptionistSessionActive && awaitingReceptionistSpeech);
         if ((!listeningEnabled && !allowForceListen) || micPausedByUi || isSpeaking) return;
@@ -1013,6 +1019,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     private void speakWhatsAppConfirmation(String contactName) {
         speak("WhatsApp chat with " + contactName + " is open. Tap send when ready.");
     }
+
     private void navigateWithMaps(String destination) {
         try {
             Uri mapsUri = Uri.parse("google.navigation:q=" + Uri.encode(destination));
@@ -1071,8 +1078,22 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     }
 
     private void openAnyApp(String spokenAppName) {
-        if (spokenAppName == null || spokenAppName.isEmpty()) {
-            speak("Which app do you want to open?");
+        if (spokenAppName == null || spokenAppName.trim().isEmpty()) {
+            emitActionOutput("Which app do you want to open?", true);
+            return;
+        }
+        String lower = spokenAppName.toLowerCase(Locale.US).trim();
+        if (lower.contains("bluetooth") || lower.contains("wifi") || lower.contains("wi-fi")
+                || lower.contains("hotspot") || lower.contains("battery") || lower.contains("location")
+                || lower.contains("display") || lower.contains("dark mode") || lower.contains("setting")
+                || lower.contains("sound") || lower.contains("brightness")) {
+            emitActionOutput(DeviceControlHelper.changeSetting(this, lower, "open"), true);
+            return;
+        }
+        if (lower.equals("files") || lower.equals("my files") || lower.equals("downloads")
+                || lower.equals("download") || lower.equals("documents")) {
+            String folder = (lower.equals("files") || lower.equals("my files")) ? "" : lower;
+            emitActionOutput(FileControlHelper.listFiles(this, folder), true);
             return;
         }
 
@@ -1080,22 +1101,21 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             AppLauncherUtil.AppEntry match =
                     AppLauncherUtil.findBestMatch(this, spokenAppName);
             if (match == null) {
-                speak("I could not find an app called " + spokenAppName);
+                emitActionOutput("I could not find an app called " + spokenAppName + ".", true);
                 return;
             }
             boolean opened = VamshiAccessibilityService.isRunning()
                     ? VamshiAccessibilityService.launchApp(match.packageName)
                     : AppLauncherUtil.launch(this, match.packageName);
             if (opened) {
-                speak("Opening " + match.label);
+                emitActionOutput("Opening " + match.label + ".", true);
             } else {
-                speak("Sorry, I could not open " + match.label);
+                emitActionOutput("Sorry, I could not open " + match.label + ".", true);
             }
         } catch (Exception e) {
-            speak("Open app error: " + e.getClass().getSimpleName());
+            emitActionOutput("Open app error: " + e.getClass().getSimpleName(), true);
         }
     }
-
     private void runVoiceVision(String prompt, boolean useFrontCamera, boolean saveAsMyFace) {
         boolean hasCamera = ContextCompat.checkSelfPermission(
                 this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
@@ -1163,6 +1183,22 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                 + (uiHints.isEmpty() ? "" : ", ui=" + uiHints);
     }
 
+    private void broadcastResultToChat(String text) {
+        if (!currentActionFromChatUi || text == null || text.trim().isEmpty()) return;
+        try {
+            Intent b = new Intent(ACTION_RESULT_BROADCAST);
+            b.setPackage(getPackageName());
+            b.putExtra("result_text", text.trim());
+            sendBroadcast(b);
+        } catch (Exception ignored) {}
+    }
+
+    private void emitActionOutput(String text, boolean continueConversation) {
+        broadcastResultToChat(text);
+        currentActionFromChatUi = false;
+        speak(text, listeningEnabled, continueConversation);
+    }
+
     private void summarizePhoneDataWithBrain(String contextPayload) {
         updateNotification("Reading data...");
         String followPrompt = "Rakesh asked: \"" + lastVoiceCommand + "\"\n\n"
@@ -1172,6 +1208,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     }
 
     private void askAINative(String message) {
+        currentActionFromChatUi = false;
         lastVoiceCommand = message != null ? message : "";
         updateNotification("Thinking...");
         askBackend(ASSIST_URL, message, true);
@@ -1251,10 +1288,8 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                     endConversationMode();
                     runAiAction(finalAction);
                 } else {
-                    speak(
-                            finalReply != null ? finalReply : "I hit a snag there, sir.",
-                            listeningEnabled,
-                            true);
+                    String out = finalReply != null ? finalReply : "I hit a snag there, sir.";
+                    emitActionOutput(out, true);
                 }
             });
         }).start();
@@ -1365,96 +1400,103 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                 }
                 case "flashlight": {
                     boolean on = !"off".equalsIgnoreCase(action.optString("state", "on"));
-                    speak(DeviceControlHelper.setFlashlight(this, on), listeningEnabled, true);
+                    emitActionOutput(DeviceControlHelper.setFlashlight(this, on), true);
                     return;
                 }
                 case "volume":
-                    speak(DeviceControlHelper.adjustVolume(this, action.optString("direction", "up")),
-                            listeningEnabled, true);
+                    emitActionOutput(DeviceControlHelper.adjustVolume(this, action.optString("direction", "up")), true);
                     return;
                 case "battery":
-                    speak(DeviceControlHelper.getBatteryStatus(this), listeningEnabled, true);
+                    emitActionOutput(DeviceControlHelper.getBatteryStatus(this), true);
                     return;
                 case "alarm":
-                    speak(DeviceControlHelper.setAlarm(
+                    emitActionOutput(DeviceControlHelper.setAlarm(
                             this,
                             action.optInt("hour", -1),
                             action.optInt("minute", 0),
-                            action.optString("label", "")),
-                            listeningEnabled, true);
+                            action.optString("label", "")), true);
                     return;
                 case "timer":
-                    speak(DeviceControlHelper.setTimer(
+                    emitActionOutput(DeviceControlHelper.setTimer(
                             this,
                             action.optInt("seconds", 0),
-                            action.optString("label", "")),
-                            listeningEnabled, true);
+                            action.optString("label", "")), true);
                     return;
                 case "lock_screen":
                     endConversationMode();
-                    speak(DeviceControlHelper.lockScreen());
+                    emitActionOutput(DeviceControlHelper.lockScreen(), false);
                     return;
                 case "screenshot":
-                    speak(DeviceControlHelper.takeScreenshot(), listeningEnabled, true);
+                    emitActionOutput(DeviceControlHelper.takeScreenshot(), true);
                     return;
                 case "go_home":
-                    speak(DeviceControlHelper.goHome(this), listeningEnabled, true);
+                    emitActionOutput(DeviceControlHelper.goHome(this), true);
                     return;
                 case "go_back":
-                    speak(DeviceControlHelper.goBack(), listeningEnabled, true);
+                    emitActionOutput(DeviceControlHelper.goBack(), true);
                     return;
                 case "open_url": {
                     String url = action.optString("url", "").trim();
-                    speak(DeviceControlHelper.openUrl(this, url), listeningEnabled, true);
+                    emitActionOutput(DeviceControlHelper.openUrl(this, url), true);
                     return;
                 }
                 case "create_file": {
                     String fPath = action.optString("path", "").trim();
                     String fContent = action.optString("content", "");
                     boolean fAppend = action.optBoolean("append", false);
-                    speak(FileControlHelper.createOrWriteFile(this, fPath, fContent, fAppend),
-                            listeningEnabled, true);
+                    emitActionOutput(FileControlHelper.createOrWriteFile(this, fPath, fContent, fAppend), true);
                     return;
                 }
                 case "read_file": {
                     String fPath = action.optString("path", "").trim();
                     String fileData = FileControlHelper.readFile(this, fPath);
-                    if (fileData.startsWith("FILE:")) {
+                    if (fileData.startsWith("FILE:") && (!currentActionFromChatUi || fileData.length() > 1800)) {
                         summarizePhoneDataWithBrain("Phone file data (" + fPath + "):\n" + fileData);
                     } else {
-                        speak(fileData, listeningEnabled, true);
+                        emitActionOutput(fileData.replaceFirst("^FILE:", "File "), true);
                     }
                     return;
                 }
                 case "list_files": {
                     String fPath = action.optString("path", "").trim();
                     String listData = FileControlHelper.listFiles(this, fPath);
-                    if (listData.length() > 260) {
+                    if (listData.length() > 260 && !currentActionFromChatUi) {
                         summarizePhoneDataWithBrain("Phone folder listing:\n" + listData);
                     } else {
-                        speak(listData, listeningEnabled, true);
+                        emitActionOutput(listData, true);
+                    }
+                    return;
+                }
+                case "search_files": {
+                    String fQuery = action.optString("query", "").trim();
+                    String fPath = action.optString("path", "").trim();
+                    String searchData = FileControlHelper.searchFiles(this, fQuery, fPath);
+                    if (searchData.startsWith("SEARCH_RESULTS:") && !currentActionFromChatUi) {
+                        summarizePhoneDataWithBrain("Phone file search:\n" + searchData);
+                    } else {
+                        emitActionOutput(searchData.replaceFirst("^SEARCH_RESULTS:\\s*", ""), true);
                     }
                     return;
                 }
                 case "delete_file": {
                     String fPath = action.optString("path", "").trim();
-                    speak(FileControlHelper.deleteFile(this, fPath), listeningEnabled, true);
+                    emitActionOutput(FileControlHelper.deleteFile(this, fPath), true);
                     return;
                 }
                 case "change_setting": {
                     String sName = action.optString("setting", "").trim();
                     String sVal = action.optString("value", "").trim();
-                    speak(DeviceControlHelper.changeSetting(this, sName, sVal), listeningEnabled, true);
+                    emitActionOutput(DeviceControlHelper.changeSetting(this, sName, sVal), true);
                     return;
                 }
                 case "tap_text": {
                     String target = action.optString("text", "").trim();
                     if (!VamshiAccessibilityService.isRunning()) {
-                        speak("Please enable the Vamshi accessibility service first.", listeningEnabled, true);
+                        emitActionOutput("Please enable the Vamshi accessibility service first.", true);
                     } else if (VamshiAccessibilityService.clickText(target)) {
-                        speak("Tapped " + target + ", sir.", listeningEnabled, true);
+                        emitActionOutput("Tapped " + target + ", sir.", true);
                     } else {
-                        speak("I could not find " + target + " on the screen.", listeningEnabled, true);
+                        emitActionOutput("I could not find " + target + " on the screen.", true);
                     }
                     return;
                 }
@@ -1462,33 +1504,36 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                     int x = action.optInt("x", -1);
                     int y = action.optInt("y", -1);
                     if (!VamshiAccessibilityService.isRunning()) {
-                        speak("Please enable the Vamshi accessibility service first.", listeningEnabled, true);
+                        emitActionOutput("Please enable the Vamshi accessibility service first.", true);
                     } else if (VamshiAccessibilityService.tapXY(x, y)) {
-                        speak("Tapped that spot, sir.", listeningEnabled, true);
+                        emitActionOutput("Tapped that spot, sir.", true);
                     } else {
-                        speak("Could not tap those coordinates.", listeningEnabled, true);
+                        emitActionOutput("Could not tap those coordinates.", true);
                     }
                     return;
                 }
                 case "type_text": {
                     String txt = action.optString("text", "");
-                    if (!VamshiAccessibilityService.isRunning()) {
-                        speak("Please enable the Vamshi accessibility service first.", listeningEnabled, true);
+                    String fg = VamshiAccessibilityService.getForegroundPackage();
+                    if (getPackageName().equals(fg)) {
+                        emitActionOutput("You are inside Vamshi chat. Open another app first if you want me to type on screen.", true);
+                    } else if (!VamshiAccessibilityService.isRunning()) {
+                        emitActionOutput("Please enable the Vamshi accessibility service first.", true);
                     } else if (VamshiAccessibilityService.typeText(txt)) {
-                        speak("Typed it, sir.", listeningEnabled, true);
+                        emitActionOutput("Typed it, sir.", true);
                     } else {
-                        speak("I could not find an active text box to type into.", listeningEnabled, true);
+                        emitActionOutput("I could not find an active text box to type into.", true);
                     }
                     return;
                 }
                 case "scroll_screen": {
                     String dir = action.optString("direction", "down").trim();
                     if (!VamshiAccessibilityService.isRunning()) {
-                        speak("Please enable the Vamshi accessibility service first.", listeningEnabled, true);
+                        emitActionOutput("Please enable the Vamshi accessibility service first.", true);
                     } else if (VamshiAccessibilityService.scrollScreen(dir)) {
-                        speak("Scrolled " + dir + ", sir.", listeningEnabled, true);
+                        emitActionOutput("Scrolled " + dir + ", sir.", true);
                     } else {
-                        speak("Could not scroll " + dir + " right now.", listeningEnabled, true);
+                        emitActionOutput("Could not scroll " + dir + " right now.", true);
                     }
                     return;
                 }
@@ -1504,6 +1549,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             speak("Action error: " + e.getClass().getSimpleName());
         }
     }
+
     private void executeAction(
             String type,
             String contact,
@@ -1603,7 +1649,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         } catch (Exception ignored) {}
         savedAlarmVolume = -1;
     }
-
     private void applyTtsAudioAttributes(boolean useCallAlarmStream) {
         if (textToSpeech == null) return;
         try {
