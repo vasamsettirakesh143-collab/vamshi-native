@@ -3,6 +3,8 @@ package com.vamshi.ai;
 import android.Manifest;
 import android.app.Activity;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -27,6 +29,7 @@ import android.util.Base64;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ImageButton;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -58,37 +61,48 @@ import java.util.Locale;
 
 public class MainActivity extends AppCompatActivity implements RecognitionListener {
 
-    private static final String ASSIST_URL =
-            "https://vamshi-backend-y6ja.onrender.com/assist";
-    private static final String VISION_URL =
-            "https://vamshi-backend-y6ja.onrender.com/vision";
-    private static final String HISTORY_URL =
-            "https://vamshi-backend-y6ja.onrender.com/history?limit=50";
-
+    private static final String BASE_URL = "https://vamshi-backend-y6ja.onrender.com";
+    private static final String ASSIST_URL = BASE_URL + "/assist";
+    private static final String VISION_URL = BASE_URL + "/vision";
+    private static final String HISTORY_URL = BASE_URL + "/history?limit=50";
+    private static final String PING_URL = BASE_URL + "/ping";
     private static final int PERMISSIONS_REQUEST = 100;
     private static final int HTTP_TIMEOUT_MS = 45000;
     private static final int MAX_VISION_DIMENSION = 1280;
 
+    private static final String ADB_AUTOHEAL_CMD =
+            "adb shell pm grant com.vamshi.ai android.permission.WRITE_SECURE_SETTINGS";
+
+    private LinearLayout rootContainer;
+    private LinearLayout hudHeader;
+    private LinearLayout inputBar;
+    private JarvisOrbView jarvisOrb;
+    private TextView hudTitle;
+    private TextView statusText;
     private RecyclerView chatRecyclerView;
     private EditText messageInput;
     private ImageButton sendButton;
     private ImageButton micButton;
-    private TextView statusText;
-
     private ChatAdapter chatAdapter;
     private ArrayList<ChatMessage> chatMessages;
 
+    private Button btnAccessibility;
     private Button btnScreenShare;
+    private Button btnVoiceMode;
+    private Button btnBriefing;
+    private Button btnNotifications;
+    private Button btnSystemAccess;
+
     private ActivityResultLauncher<Intent> screenCaptureLauncher;
     private SpeechRecognizer speechRecognizer;
     private boolean micActive = false;
     private String lastUserPrompt = "";
     private BroadcastReceiver actionResultReceiver;
+    private BroadcastReceiver serviceStateReceiver;
 
     private static class HttpResult {
         final int statusCode;
         final String body;
-
         HttpResult(int statusCode, String body) {
             this.statusCode = statusCode;
             this.body = body;
@@ -122,11 +136,23 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
         try {
             setContentView(R.layout.activity_main);
 
+            rootContainer = findViewById(R.id.rootContainer);
+            hudHeader = findViewById(R.id.hudHeader);
+            inputBar = findViewById(R.id.inputBar);
+            jarvisOrb = findViewById(R.id.jarvisOrb);
+            hudTitle = findViewById(R.id.hudTitle);
+            statusText = findViewById(R.id.statusText);
             chatRecyclerView = findViewById(R.id.chatRecyclerView);
             messageInput = findViewById(R.id.messageInput);
             sendButton = findViewById(R.id.sendButton);
             micButton = findViewById(R.id.micButton);
-            statusText = findViewById(R.id.statusText);
+
+            btnAccessibility = findViewById(R.id.btnAccessibility);
+            btnScreenShare = findViewById(R.id.btnScreenShare);
+            btnVoiceMode = findViewById(R.id.btnVoiceMode);
+            btnBriefing = findViewById(R.id.btnBriefing);
+            btnNotifications = findViewById(R.id.btnNotifications);
+            btnSystemAccess = findViewById(R.id.btnSystemAccess);
 
             chatMessages = new ArrayList<>();
             chatAdapter = new ChatAdapter(chatMessages);
@@ -136,28 +162,48 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             sendButton.setOnClickListener(v -> sendMessage());
             micButton.setOnClickListener(v -> toggleMic());
 
-            Button btnAccessibility = findViewById(R.id.btnAccessibility);
-            Button btnNotifications = findViewById(R.id.btnNotifications);
-            btnScreenShare = findViewById(R.id.btnScreenShare);
+            if (jarvisOrb != null) {
+                jarvisOrb.setOnClickListener(v -> {
+                    boolean devil = JarvisPrefs.toggleDevilTheme(this);
+                    applyHudTheme(devil);
+                    JarvisSoundHelper.playWakeChime();
+                    Toast.makeText(this,
+                            devil ? "Devil HUD Mode" : "JARVIS HUD Mode",
+                            Toast.LENGTH_SHORT).show();
+                });
+            }
 
-            btnAccessibility.setOnClickListener(v -> {
-                try {
-                    startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
-                } catch (Exception ignored) {}
-            });
+            if (btnBriefing != null) {
+                btnBriefing.setOnClickListener(v -> triggerBriefing());
+            }
 
-            btnNotifications.setOnClickListener(v -> {
-                try {
-                    startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
-                } catch (Exception ignored) {}
-            });
+            if (btnVoiceMode != null) {
+                refreshVoiceButtonUi();
+                btnVoiceMode.setOnClickListener(v -> {
+                    String next = JarvisPrefs.cycleVoiceMode(this);
+                    refreshVoiceButtonUi();
+                    sendServiceControl("refresh_prefs");
+                    JarvisSoundHelper.playActionChime();
+                    String msg = "telugu".equals(next)
+                            ? "Voice: తెలుగు (Mohan Neural)"
+                            : ("indian".equals(next) ? "Voice: Indian English" : "Voice: British JARVIS");
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+                });
+            }
+
+            if (btnAccessibility != null) {
+                btnAccessibility.setOnClickListener(v -> handleAccessibilityClick());
+            }
+
+            if (btnNotifications != null) {
+                btnNotifications.setOnClickListener(v -> showNotificationsDialog());
+            }
 
             if (btnScreenShare != null) {
                 refreshScreenShareButton();
                 btnScreenShare.setOnClickListener(v -> toggleScreenShare());
             }
 
-            Button btnSystemAccess = findViewById(R.id.btnSystemAccess);
             if (btnSystemAccess != null) {
                 btnSystemAccess.setOnClickListener(v -> showSystemAccessDialog());
             }
@@ -169,7 +215,8 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
                     String resultText = intent.getStringExtra("result_text");
                     if (resultText != null && !resultText.trim().isEmpty()) {
                         appendMessage(resultText.trim(), false);
-                        setStatus("Ready", 0xFF8BC34A);
+                        setStatus("Systems Online • Listening", getReadyStatusColor());
+                        if (jarvisOrb != null) jarvisOrb.setState(JarvisOrbView.STATE_IDLE);
                     }
                 }
             };
@@ -179,90 +226,138 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
                     new IntentFilter(VamshiForegroundService.ACTION_RESULT_BROADCAST),
                     ContextCompat.RECEIVER_NOT_EXPORTED);
 
-            requestNeededPermissions();
-            startBackgroundService();
-            checkAccessibilityPrompt();
-            requestIgnoreBatteryOptimization();
-            loadChatHistory();
+            serviceStateReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (intent == null) return;
+                    String orbState = intent.getStringExtra("orb_state");
+                    String stText = intent.getStringExtra("status_text");
+                    if (jarvisOrb != null && orbState != null) {
+                        jarvisOrb.setState(orbState);
+                    }
+                    if (stText != null && !stText.isEmpty()) {
+                        setStatus(stText, getOrbStatusColor(orbState));
+                    }
+                }
+            };
+            ContextCompat.registerReceiver(
+                    this,
+                    serviceStateReceiver,
+                    new IntentFilter(VamshiForegroundService.ACTION_STATE_BROADCAST),
+                    ContextCompat.RECEIVER_NOT_EXPORTED);
 
-        } catch (Throwable e) {
-            android.widget.LinearLayout root = new android.widget.LinearLayout(this);
-            root.setOrientation(android.widget.LinearLayout.VERTICAL);
-            TextView errorView = new TextView(this);
-            errorView.setTextColor(0xFFFF3333);
-            errorView.setTextSize(16);
-            errorView.setPadding(40, 100, 40, 40);
-            errorView.setText("STARTUP ERROR:\n\n" + android.util.Log.getStackTraceString(e));
-            setContentView(root, new android.view.ViewGroup.LayoutParams(
-                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
-            root.addView(errorView);
+            applyHudTheme(JarvisPrefs.isDevilTheme(this));
+            refreshAccessibilityButton();
+            pingBackendWarmup();
+            loadChatHistory();
+            requestNeededPermissions();
+            requestIgnoreBatteryOptimization();
+            startBackgroundService();
+
+            if (!VamshiAccessibilityService.isRunning()) {
+                VamshiAccessibilityService.tryAutoHealAccessibility(this);
+            }
+            new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                refreshAccessibilityButton();
+                checkAccessibilityPrompt();
+            }, 650);
+        } catch (Exception e) {
+            Toast.makeText(this, "Init error: " + e.getMessage(), Toast.LENGTH_LONG).show();
         }
     }
 
-    private void loadChatHistory() {
-        setStatus("Syncing memory...", 0xFFFFD54F);
+    private void applyHudTheme(boolean devil) {
+        if (jarvisOrb != null) {
+            jarvisOrb.setDevilTheme(devil);
+        }
+        int accent = devil ? 0xFFFF1744 : 0xFF00E5FF;
+        int rootBg = devil ? 0xFF0B0507 : 0xFF05080F;
+        int barBg = devil ? 0xFF16090D : 0xFF0B1220;
 
+        if (rootContainer != null) rootContainer.setBackgroundColor(rootBg);
+        if (hudHeader != null) hudHeader.setBackgroundColor(barBg);
+        if (inputBar != null) inputBar.setBackgroundColor(barBg);
+        if (chatRecyclerView != null) chatRecyclerView.setBackgroundColor(rootBg);
+        if (hudTitle != null) {
+            hudTitle.setText(devil ? "VAMSHI // DEVIL CORE" : "VAMSHI // J.A.R.V.I.S");
+            hudTitle.setTextColor(accent);
+        }
+        if (btnBriefing != null) btnBriefing.setTextColor(accent);
+        if (micButton != null) micButton.setImageTintList(ColorStateList.valueOf(accent));
+        if (sendButton != null) sendButton.setImageTintList(ColorStateList.valueOf(accent));
+    }
+
+    private int getReadyStatusColor() {
+        return JarvisPrefs.isDevilTheme(this) ? 0xFFFF5252 : 0xFF94A3B8;
+    }
+
+    private int getOrbStatusColor(String orbState) {
+        if (JarvisOrbView.STATE_ACTING.equals(orbState)) return 0xFFFFB300;
+        if (JarvisOrbView.STATE_THINKING.equals(orbState)) return 0xFF818CF8;
+        if (JarvisOrbView.STATE_SPEAKING.equals(orbState)) return 0xFF00E5FF;
+        if (JarvisOrbView.STATE_LISTENING.equals(orbState)) return 0xFF22C55E;
+        return getReadyStatusColor();
+    }
+
+    private void pingBackendWarmup() {
         new Thread(() -> {
-            ArrayList<ChatMessage> loaded = new ArrayList<>();
             HttpURLConnection conn = null;
-
             try {
-                URL url = new URL(HISTORY_URL);
-                conn = (HttpURLConnection) url.openConnection();
+                conn = (HttpURLConnection) new URL(PING_URL).openConnection();
                 conn.setRequestMethod("GET");
-                conn.setConnectTimeout(HTTP_TIMEOUT_MS);
-                conn.setReadTimeout(HTTP_TIMEOUT_MS);
+                conn.setConnectTimeout(10000);
+                conn.setReadTimeout(10000);
+                conn.getResponseCode();
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }).start();
+    }
 
-                int statusCode = conn.getResponseCode();
-                if (statusCode < 400) {
-                    InputStream stream = conn.getInputStream();
-                    if (stream != null) {
-                        StringBuilder sb = new StringBuilder();
-                        try (BufferedReader br = new BufferedReader(
-                                new InputStreamReader(stream, StandardCharsets.UTF_8))) {
-                            String line;
-                            while ((line = br.readLine()) != null) {
-                                sb.append(line);
-                            }
-                        }
-                        JSONObject json = new JSONObject(sb.toString());
-                        JSONArray arr = json.optJSONArray("messages");
-                        if (arr != null) {
-                            for (int i = 0; i < arr.length(); i++) {
-                                JSONObject item = arr.optJSONObject(i);
-                                if (item == null) continue;
-                                String role = item.optString("role", "user");
-                                String content = item.optString("content", "").trim();
-                                if (!content.isEmpty()) {
-                                    loaded.add(new ChatMessage(content, "user".equals(role)));
-                                }
+    private void loadChatHistory() {
+        new Thread(() -> {
+            HttpURLConnection conn = null;
+            final ArrayList<ChatMessage> loaded = new ArrayList<>();
+            try {
+                conn = (HttpURLConnection) new URL(HISTORY_URL).openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(15000);
+                if (conn.getResponseCode() < 400) {
+                    StringBuilder sb = new StringBuilder();
+                    try (BufferedReader br = new BufferedReader(
+                            new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = br.readLine()) != null) sb.append(line);
+                    }
+                    JSONObject json = new JSONObject(sb.toString());
+                    JSONArray arr = json.optJSONArray("history");
+                    if (arr != null) {
+                        for (int i = 0; i < arr.length(); i++) {
+                            JSONObject item = arr.optJSONObject(i);
+                            if (item == null) continue;
+                            String role = item.optString("role", "");
+                            String msg = item.optString("message", "").trim();
+                            if (!msg.isEmpty()) {
+                                loaded.add(new ChatMessage(msg, "user".equals(role)));
                             }
                         }
                     }
                 }
             } catch (Exception ignored) {
-                // Offline or backend waking up — fail silently.
             } finally {
-                if (conn != null) {
-                    conn.disconnect();
-                }
+                if (conn != null) conn.disconnect();
             }
 
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
-
-                if (!loaded.isEmpty()) {
-                    boolean wasEmpty = chatMessages.isEmpty();
-                    chatMessages.addAll(0, loaded);
+                if (!loaded.isEmpty() && chatMessages.isEmpty()) {
+                    chatMessages.addAll(loaded);
                     chatAdapter.notifyDataSetChanged();
-                    if (wasEmpty) {
-                        chatRecyclerView.scrollToPosition(chatMessages.size() - 1);
-                    }
-                }
-
-                if (statusText != null && "Syncing memory...".equals(statusText.getText().toString())) {
-                    setStatus("😈 Vamshi AI", 0xFFFF1744);
+                    scrollToBottom();
+                } else if (chatMessages.isEmpty()) {
+                    appendMessage("Systems online, sir. Say \"Vamshi\" anytime, tap Brief for your daily briefing, or command me to control any app.", false);
                 }
             });
         }).start();
@@ -283,25 +378,132 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
         } catch (Exception ignored) {}
     }
 
-    private void checkAccessibilityPrompt() {
-        if (VamshiAccessibilityService.isRunning()) return;
+    private void triggerBriefing() {
+        JarvisSoundHelper.playWakeChime();
+        setStatus("Preparing briefing...", 0xFF818CF8);
+        if (jarvisOrb != null) jarvisOrb.setState(JarvisOrbView.STATE_THINKING);
+        try {
+            Intent intent = new Intent(this, VamshiForegroundService.class);
+            intent.putExtra("control", "briefing");
+            intent.putExtra("from_chat_ui", true);
+            ContextCompat.startForegroundService(this, intent);
+        } catch (Exception e) {
+            Toast.makeText(this, "Could not start briefing", Toast.LENGTH_SHORT).show();
+        }
+    }
 
-        new AlertDialog.Builder(this)
-                .setTitle("Enable Vamshi Assistant")
-                .setMessage("Vamshi needs the Accessibility service to open apps, search YouTube, and read the screen.\n\nTap ENABLE, find \"Vamshi AI\" in the list, and turn it ON.")
-                .setPositiveButton("ENABLE", (dialog, which) -> {
+    private void handleAccessibilityClick() {
+        if (VamshiAccessibilityService.isRunning()) {
+            showAccessibilityKeepAliveDialog(true);
+            return;
+        }
+        if (VamshiAccessibilityService.tryAutoHealAccessibility(this)) {
+            refreshAccessibilityButton();
+            JarvisSoundHelper.playDoneChime();
+            Toast.makeText(this, "Accessibility auto-healed and turned ON!", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        showAccessibilityKeepAliveDialog(false);
+    }
+
+    private void showAccessibilityKeepAliveDialog(boolean alreadyOn) {
+        boolean autoHealReady = VamshiAccessibilityService.canAutoHeal(this);
+        String msg = (alreadyOn
+                ? "Accessibility is currently ON.\n\n"
+                : "Accessibility is currently OFF.\n\n")
+                + "Why Android turns it off & how to stop it permanently:\n"
+                + "1. Enable \"Vamshi AI\" in Accessibility settings.\n"
+                + "2. Open App Info -> 3-dots (top right) -> \"Allow restricted settings\" (Android 13/14/15).\n"
+                + "3. Set Battery to \"Unrestricted\" + Lock Vamshi in Recents.\n"
+                + "4. Auto-Heal (" + (autoHealReady ? "ACTIVE!" : "Needs 1-time ADB command") + "): lets Vamshi turn itself back ON automatically.";
+
+        AlertDialog.Builder b = new AlertDialog.Builder(this)
+                .setTitle("Vamshi Accessibility Shield")
+                .setMessage(msg)
+                .setPositiveButton("Accessibility Settings", (d, w) -> {
                     try {
                         startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
                     } catch (Exception ignored) {}
                 })
-                .setNegativeButton("Later", null)
+                .setNeutralButton("App Info (Restricted)", (d, w) -> openAppInfoSettings());
+        if (!autoHealReady) {
+            b.setNegativeButton("Copy ADB Auto-Heal", (d, w) -> copyAdbCommand());
+        } else {
+            b.setNegativeButton("Close", null);
+        }
+        b.show();
+    }
+
+    private void openAppInfoSettings() {
+        try {
+            Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + getPackageName()));
+            startActivity(i);
+        } catch (Exception ignored) {}
+    }
+
+    private void copyAdbCommand() {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("Vamshi ADB Auto-Heal", ADB_AUTOHEAL_CMD));
+                Toast.makeText(this, "Copied ADB command:\n" + ADB_AUTOHEAL_CMD, Toast.LENGTH_LONG).show();
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void checkAccessibilityPrompt() {
+        if (VamshiAccessibilityService.isRunning()) return;
+        showAccessibilityKeepAliveDialog(false);
+    }
+
+    private void refreshAccessibilityButton() {
+        if (btnAccessibility == null) return;
+        boolean on = VamshiAccessibilityService.isRunning();
+        if (on) {
+            btnAccessibility.setText("Access: ON");
+            btnAccessibility.setTextColor(0xFF4ADE80);
+            btnAccessibility.setBackgroundTintList(ColorStateList.valueOf(0xFF0D2618));
+        } else {
+            btnAccessibility.setText("Access: OFF");
+            btnAccessibility.setTextColor(0xFFFF5252);
+            btnAccessibility.setBackgroundTintList(ColorStateList.valueOf(0xFF231015));
+        }
+    }
+
+    private void refreshVoiceButtonUi() {
+        if (btnVoiceMode == null) return;
+        btnVoiceMode.setText(JarvisPrefs.getVoiceShortLabel(this));
+    }
+
+    private void showNotificationsDialog() {
+        boolean smart = JarvisPrefs.isSmartNotifsEnabled(this);
+        String[] items = new String[]{
+                (smart ? "✓ " : "○ ") + "Smart Notification Filter (Skip OTP/spam, highlight urgent)",
+                "Open Notification Access Settings"
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("JARVIS Notification Shield")
+                .setItems(items, (d, which) -> {
+                    if (which == 0) {
+                        boolean next = !smart;
+                        JarvisPrefs.setSmartNotifsEnabled(this, next);
+                        Toast.makeText(this,
+                                next ? "Smart Filtering ON" : "Reading All Notifications",
+                                Toast.LENGTH_SHORT).show();
+                    } else if (which == 1) {
+                        try {
+                            startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+                        } catch (Exception ignored) {}
+                    }
+                })
+                .setPositiveButton("Close", null)
                 .show();
     }
 
     private void requestIgnoreBatteryOptimization() {
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
         if (pm == null) return;
-
         if (!pm.isIgnoringBatteryOptimizations(getPackageName())) {
             try {
                 startActivity(new Intent(
@@ -313,7 +515,6 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
 
     private void requestNeededPermissions() {
         ArrayList<String> needed = new ArrayList<>();
-
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             needed.add(Manifest.permission.RECORD_AUDIO);
         }
@@ -353,7 +554,7 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             boolean micGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
             if (micGranted) {
                 startBackgroundService();
-                setStatus("Ready", 0xFF8BC34A);
+                setStatus("Systems Online • Listening", getReadyStatusColor());
             } else {
                 setStatus("Microphone permission needed for voice", 0xFFFF7043);
             }
@@ -363,19 +564,23 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
     private void sendMessage() {
         String text = messageInput.getText().toString().trim();
         if (text.isEmpty()) return;
-
         messageInput.setText("");
         lastUserPrompt = text;
         appendMessage(text, true);
-        setStatus("Thinking...", 0xFFFFD54F);
+        setStatus("Thinking...", 0xFF818CF8);
+        if (jarvisOrb != null) jarvisOrb.setState(JarvisOrbView.STATE_THINKING);
         askBackend(text);
     }
 
     private boolean isVisionQuery(String text) {
         String lower = text.toLowerCase(Locale.US);
-        return lower.contains("see me") || lower.contains("look at") || lower.contains("dress")
-                || lower.contains("wearing") || lower.contains("what do you see")
-                || lower.contains("front of you");
+        if (lower.contains("screen") || lower.contains("screenshot") || lower.contains("display")) {
+            return false;
+        }
+        return lower.contains("see me") || lower.contains("look at me")
+                || lower.contains("look at my face") || lower.contains("dress")
+                || lower.contains("wearing") || lower.contains("front of you")
+                || lower.contains("front camera") || lower.contains("back camera");
     }
 
     private void askBackend(String message) {
@@ -385,7 +590,8 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             if (!hasCamera) {
                 ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.CAMERA}, PERMISSIONS_REQUEST);
                 appendMessage("Camera permission is needed to see. Please allow it and try again.", false);
-                setStatus("Ready", 0xFF8BC34A);
+                setStatus("Systems Online • Listening", getReadyStatusColor());
+                if (jarvisOrb != null) jarvisOrb.setState(JarvisOrbView.STATE_IDLE);
                 return;
             }
             captureAndAskVision(message);
@@ -394,25 +600,29 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
 
         new Thread(() -> {
             String actionJson = null;
+            String agentGoal = "";
             String reply = null;
-
             try {
                 JSONObject body = new JSONObject();
                 body.put("message", message);
                 body.put("capabilities", "full_agent_v3");
+                body.put("languagePref", JarvisPrefs.getLanguagePref(this));
+                body.put("notifications", VamshiNotificationListenerService.getRecentNotificationsSummary());
                 body.put("phoneState", "screenEye=" + JarvisScreenProjectionHelper.isActive()
                         + ", accessibility=" + VamshiAccessibilityService.isRunning()
+                        + ", overlay=" + JarvisOverlayHelper.canDrawOverlays(this)
+                        + ", voiceProfile=" + JarvisPrefs.getVoiceProfile(this)
                         + ", storageAccess=" + FileControlHelper.hasStorageAccess(this)
                         + ", writeSettings=" + DeviceControlHelper.canWriteSystemSettings(this));
 
                 HttpResult result = postJson(ASSIST_URL, body);
                 JSONObject respJson = result.body.isEmpty() ? null : new JSONObject(result.body);
-
                 if (result.statusCode >= 400) {
                     reply = respJson != null
                             ? extractReply(respJson)
                             : "Backend returned error code " + result.statusCode;
                 } else if (respJson != null) {
+                    agentGoal = respJson.optString("agentGoal", "").trim();
                     if (respJson.has("action") && !respJson.isNull("action")) {
                         actionJson = respJson.getJSONObject("action").toString();
                     }
@@ -431,55 +641,68 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             }
 
             final String finalAction = actionJson;
+            final String finalAgentGoal = agentGoal;
             final String finalReply = reply;
-
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 if (finalReply != null && !finalReply.isEmpty()) {
                     appendMessage(finalReply, false);
                 }
-                if (finalAction != null) {
+                if (!finalAgentGoal.isEmpty()) {
+                    runAgentGoal(finalAgentGoal, finalAction);
+                } else if (finalAction != null) {
                     runAiAction(finalAction);
                 } else if (finalReply == null || finalReply.isEmpty()) {
                     appendMessage("Sorry, I could not get a reply.", false);
                 }
-                setStatus("Ready", 0xFF8BC34A);
+                if (finalAgentGoal.isEmpty() && finalAction == null) {
+                    setStatus("Systems Online • Listening", getReadyStatusColor());
+                    if (jarvisOrb != null) jarvisOrb.setState(JarvisOrbView.STATE_IDLE);
+                }
             });
         }).start();
     }
+
+    private void runAgentGoal(String goal, String firstActionJson) {
+        appendMessage("🤖 Autonomous Agent: " + goal, false);
+        setStatus("Executing task...", 0xFFFFB300);
+        if (jarvisOrb != null) jarvisOrb.setState(JarvisOrbView.STATE_ACTING);
+        try {
+            Intent intent = new Intent(this, VamshiForegroundService.class);
+            intent.putExtra("agent_goal", goal);
+            if (firstActionJson != null) {
+                intent.putExtra("ai_action_json", firstActionJson);
+            }
+            intent.putExtra("ai_prompt", lastUserPrompt);
+            intent.putExtra("from_chat_ui", true);
+            ContextCompat.startForegroundService(this, intent);
+        } catch (Exception e) {
+            appendMessage("Agent launch error: " + e.getClass().getSimpleName(), false);
+        }
+    }
+
     @SuppressWarnings("deprecation")
     private void captureAndAskVision(String message) {
         setStatus("Looking...", 0xFFFFD54F);
-
+        if (jarvisOrb != null) jarvisOrb.setState(JarvisOrbView.STATE_THINKING);
         new Thread(() -> {
             Camera cam = null;
             SurfaceTexture previewTexture = null;
-
             try {
                 cam = Camera.open(Camera.CameraInfo.CAMERA_FACING_FRONT);
                 if (cam == null) {
                     postBotMessage("Could not open front camera.");
                     return;
                 }
-
                 previewTexture = new SurfaceTexture(10);
                 cam.setPreviewTexture(previewTexture);
                 cam.startPreview();
-
                 Thread.sleep(600);
-
                 final SurfaceTexture textureToRelease = previewTexture;
                 cam.takePicture(null, null, (data, camera) -> {
-                    try {
-                        camera.stopPreview();
-                    } catch (Exception ignored) {}
-                    try {
-                        camera.release();
-                    } catch (Exception ignored) {}
-                    try {
-                        textureToRelease.release();
-                    } catch (Exception ignored) {}
-
+                    try { camera.stopPreview(); } catch (Exception ignored) {}
+                    try { camera.release(); } catch (Exception ignored) {}
+                    try { textureToRelease.release(); } catch (Exception ignored) {}
                     uploadVisionFrame(message, data);
                 });
             } catch (Exception camEx) {
@@ -503,23 +726,18 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
                     postBotMessage("Could not capture an image.");
                     return;
                 }
-
                 Bitmap rawBitmap = BitmapFactory.decodeByteArray(data, 0, data.length);
                 if (rawBitmap == null) {
                     postBotMessage("Could not read captured image.");
                     return;
                 }
-
                 Bitmap bitmap = scaleBitmapIfNeeded(rawBitmap, MAX_VISION_DIMENSION);
                 ByteArrayOutputStream baos = new ByteArrayOutputStream();
                 bitmap.compress(Bitmap.CompressFormat.JPEG, 80, baos);
-                if (bitmap != rawBitmap) {
-                    rawBitmap.recycle();
-                }
+                if (bitmap != rawBitmap) rawBitmap.recycle();
                 bitmap.recycle();
 
                 String encoded = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
-
                 JSONObject imgObj = new JSONObject();
                 imgObj.put("data", "data:image/jpeg;base64," + encoded);
                 imgObj.put("mimeType", "image/jpeg");
@@ -527,6 +745,7 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
                 JSONObject vBody = new JSONObject();
                 vBody.put("message", message);
                 vBody.put("image", imgObj);
+                vBody.put("languagePref", JarvisPrefs.getLanguagePref(this));
 
                 HttpResult result = postJson(VISION_URL, vBody);
                 if (result.statusCode >= 400) {
@@ -538,30 +757,21 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
                     }
                 } else {
                     JSONObject vResp = new JSONObject(result.body);
-                    reply = vResp.optString("reply", "I cannot see clearly.");
+                    reply = extractReply(vResp);
                 }
-            } catch (SocketTimeoutException e) {
-                reply = "Vision request timed out.";
-            } catch (UnknownHostException e) {
-                reply = "There is no internet connection.";
             } catch (Exception e) {
                 reply = "Vision error: " + e.getClass().getSimpleName();
             }
-
             postBotMessage(reply);
         }).start();
     }
 
-    private Bitmap scaleBitmapIfNeeded(Bitmap source, int maxDimension) {
-        int width = source.getWidth();
-        int height = source.getHeight();
-        if (width <= maxDimension && height <= maxDimension) {
-            return source;
-        }
-        float ratio = Math.min((float) maxDimension / width, (float) maxDimension / height);
-        int newWidth = Math.max(1, Math.round(width * ratio));
-        int newHeight = Math.max(1, Math.round(height * ratio));
-        return Bitmap.createScaledBitmap(source, newWidth, newHeight, true);
+    private Bitmap scaleBitmapIfNeeded(Bitmap bitmap, int maxDimension) {
+        int w = bitmap.getWidth();
+        int h = bitmap.getHeight();
+        if (w <= maxDimension && h <= maxDimension) return bitmap;
+        float ratio = Math.min((float) maxDimension / w, (float) maxDimension / h);
+        return Bitmap.createScaledBitmap(bitmap, Math.round(w * ratio), Math.round(h * ratio), true);
     }
 
     private HttpResult postJson(String urlString, JSONObject body) throws Exception {
@@ -574,29 +784,21 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             conn.setDoOutput(true);
             conn.setConnectTimeout(HTTP_TIMEOUT_MS);
             conn.setReadTimeout(HTTP_TIMEOUT_MS);
-
             try (OutputStream os = conn.getOutputStream()) {
                 os.write(body.toString().getBytes(StandardCharsets.UTF_8));
             }
-
             int statusCode = conn.getResponseCode();
             InputStream stream = statusCode >= 400 ? conn.getErrorStream() : conn.getInputStream();
             StringBuilder sb = new StringBuilder();
-
             if (stream != null) {
                 try (BufferedReader br = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
                     String line;
-                    while ((line = br.readLine()) != null) {
-                        sb.append(line);
-                    }
+                    while ((line = br.readLine()) != null) sb.append(line);
                 }
             }
-
             return new HttpResult(statusCode, sb.toString());
         } finally {
-            if (conn != null) {
-                conn.disconnect();
-            }
+            if (conn != null) conn.disconnect();
         }
     }
 
@@ -616,7 +818,7 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
                     } else {
                         sb.append(part.toString());
                     }
-                    if (i < arr.length() - 1) sb.append("\n");
+                    if (i < arr.length() - 1) sb.append(" ");
                 }
                 return sb.toString();
             }
@@ -630,17 +832,23 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
         try {
             JSONObject action = new JSONObject(actionJson);
             String type = action.optString("type", "");
+            if ("set_voice".equals(type)) {
+                String v = action.optString("voice", "jarvis");
+                JarvisPrefs.setVoiceProfile(this, v);
+                refreshVoiceButtonUi();
+            }
             String contact = action.optString("contact", "");
             String msg = action.optString("message", "");
             String appName = action.optString("app", "");
             String destination = action.optString("destination", "");
-
             appendMessage(
                     "⚡ Action: " + type
                             + (contact.isEmpty() ? "" : " → " + contact)
                             + (appName.isEmpty() ? "" : " → " + appName)
                             + (destination.isEmpty() ? "" : " → " + destination),
                     false);
+            setStatus("Executing " + type + "...", 0xFFFFB300);
+            if (jarvisOrb != null) jarvisOrb.setState(JarvisOrbView.STATE_ACTING);
 
             Intent intent = new Intent(this, VamshiForegroundService.class);
             intent.putExtra("ai_type", type);
@@ -667,7 +875,8 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) return;
             appendMessage(text, false);
-            setStatus("Ready", 0xFF8BC34A);
+            setStatus("Systems Online • Listening", getReadyStatusColor());
+            if (jarvisOrb != null) jarvisOrb.setState(JarvisOrbView.STATE_IDLE);
         });
     }
 
@@ -689,36 +898,33 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             stopMic(true);
             return;
         }
-
         boolean hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
         if (!hasMic) {
             ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.RECORD_AUDIO}, PERMISSIONS_REQUEST);
             Toast.makeText(this, "Microphone permission needed", Toast.LENGTH_SHORT).show();
             return;
         }
-
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             Toast.makeText(this, "Speech recognition not available on this phone", Toast.LENGTH_SHORT).show();
             return;
         }
-
         micActive = true;
+        JarvisSoundHelper.playWakeChime();
         sendServiceControl("pause_mic");
-
         try {
             if (speechRecognizer != null) {
                 speechRecognizer.destroy();
                 speechRecognizer = null;
             }
-
             speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
             speechRecognizer.setRecognitionListener(this);
-
+            String sttLang = JarvisPrefs.getSttLanguage(this);
             Intent recognizerIntent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             recognizerIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-            recognizerIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US");
-
-            setStatus("Listening...", 0xFF42A5F5);
+            recognizerIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, sttLang);
+            recognizerIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, sttLang);
+            setStatus("Listening (" + sttLang + ")...", 0xFF22C55E);
+            if (jarvisOrb != null) jarvisOrb.setState(JarvisOrbView.STATE_LISTENING);
             speechRecognizer.startListening(recognizerIntent);
         } catch (Exception e) {
             stopMic(true);
@@ -729,20 +935,16 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
     private void stopMic(boolean resetStatus) {
         boolean wasActive = micActive;
         micActive = false;
-
         if (speechRecognizer != null) {
-            try {
-                speechRecognizer.destroy();
-            } catch (Exception ignored) {}
+            try { speechRecognizer.destroy(); } catch (Exception ignored) {}
             speechRecognizer = null;
         }
-
         if (wasActive) {
             sendServiceControl("resume_mic");
         }
-
         if (resetStatus) {
-            setStatus("Ready", 0xFF8BC34A);
+            setStatus("Systems Online • Listening", getReadyStatusColor());
+            if (jarvisOrb != null) jarvisOrb.setState(JarvisOrbView.STATE_IDLE);
         }
     }
 
@@ -751,18 +953,16 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
         ArrayList<String> matches = results != null
                 ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 : null;
-
         if (matches == null || matches.isEmpty()) {
             stopMic(true);
             return;
         }
-
         String heard = matches.get(0);
         stopMic(false);
-
         lastUserPrompt = heard;
         appendMessage(heard, true);
-        setStatus("Thinking...", 0xFFFFD54F);
+        setStatus("Thinking...", 0xFF818CF8);
+        if (jarvisOrb != null) jarvisOrb.setState(JarvisOrbView.STATE_THINKING);
         askBackend(heard);
     }
 
@@ -781,26 +981,49 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
     @Override public void onEvent(int eventType, Bundle params) {}
 
     private void showSystemAccessDialog() {
+        boolean overlayOk = JarvisOverlayHelper.canDrawOverlays(this);
         boolean filesOk = FileControlHelper.hasStorageAccess(this);
         boolean sysOk = DeviceControlHelper.canWriteSystemSettings(this);
         boolean dndOk = DeviceControlHelper.hasDndPolicyAccess(this);
+        boolean autoHealOk = VamshiAccessibilityService.canAutoHeal(this);
+
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        boolean battOk = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
 
         String[] items = new String[]{
+                (overlayOk ? "✓ " : "○ ") + "Display Over Other Apps (Floating JARVIS HUD)",
+                (battOk ? "✓ " : "○ ") + "Unrestricted Battery (Never Kill Service)",
+                "App Info -> 3-Dots -> Allow Restricted Settings",
+                (autoHealOk ? "✓ " : "○ ") + "Copy 1-Time ADB Auto-Heal Accessibility Command",
                 (filesOk ? "✓ " : "○ ") + "All Files Access (create/read/delete files)",
                 (sysOk ? "✓ " : "○ ") + "Modify System Settings (brightness/rotate)",
                 (dndOk ? "✓ " : "○ ") + "Do Not Disturb Access (silent ringer mode)"
         };
 
         new AlertDialog.Builder(this)
-                .setTitle("Vamshi Phone Body Permissions")
+                .setTitle("JARVIS System Shield")
                 .setItems(items, (dialog, which) -> {
                     if (which == 0) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            try {
+                                startActivity(new Intent(
+                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                        Uri.parse("package:" + getPackageName())));
+                            } catch (Exception ignored) {}
+                        }
+                    } else if (which == 1) {
+                        requestIgnoreBatteryOptimization();
+                    } else if (which == 2) {
+                        openAppInfoSettings();
+                    } else if (which == 3) {
+                        copyAdbCommand();
+                    } else if (which == 4) {
                         if (!FileControlHelper.openStoragePermissionSettings(this)) {
                             Toast.makeText(this, "Storage permission already handled below Android 11", Toast.LENGTH_SHORT).show();
                         }
-                    } else if (which == 1) {
+                    } else if (which == 5) {
                         DeviceControlHelper.openWriteSettingsPermission(this);
-                    } else if (which == 2) {
+                    } else if (which == 6) {
                         DeviceControlHelper.openDndPolicySettings(this);
                     }
                 })
@@ -833,28 +1056,35 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
         if (btnScreenShare == null) return;
         if (active) {
             btnScreenShare.setText("Screen Eye: ON");
-            btnScreenShare.setTextColor(0xFF4CAF50);
-            btnScreenShare.setBackgroundTintList(ColorStateList.valueOf(0xFF0D2614));
+            btnScreenShare.setTextColor(0xFF4ADE80);
+            btnScreenShare.setBackgroundTintList(ColorStateList.valueOf(0xFF0D2618));
         } else {
             btnScreenShare.setText("Screen Eye");
-            btnScreenShare.setTextColor(0xFFFF5252);
-            btnScreenShare.setBackgroundTintList(ColorStateList.valueOf(0xFF1A0000));
+            btnScreenShare.setTextColor(0xFF38BDF8);
+            btnScreenShare.setBackgroundTintList(ColorStateList.valueOf(0xFF0F1C2E));
         }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        if (!VamshiAccessibilityService.isRunning()) {
+            VamshiAccessibilityService.tryAutoHealAccessibility(this);
+        }
+        refreshAccessibilityButton();
         refreshScreenShareButton();
+        refreshVoiceButtonUi();
     }
 
     @Override
     protected void onDestroy() {
         if (actionResultReceiver != null) {
-            try {
-                unregisterReceiver(actionResultReceiver);
-            } catch (Exception ignored) {}
+            try { unregisterReceiver(actionResultReceiver); } catch (Exception ignored) {}
             actionResultReceiver = null;
+        }
+        if (serviceStateReceiver != null) {
+            try { unregisterReceiver(serviceStateReceiver); } catch (Exception ignored) {}
+            serviceStateReceiver = null;
         }
         stopMic(false);
         super.onDestroy();
