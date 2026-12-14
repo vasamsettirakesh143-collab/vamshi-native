@@ -50,7 +50,10 @@ function captureLiveSnapshot() {
     canvasElement.width = videoElement.videoWidth || 640;
     canvasElement.height = videoElement.videoHeight || 480;
     const ctx = canvasElement.getContext("2d");
-    ctx.drawImage(videoElement, 0,Element.toDataURL("image/jpeg", 0.8),
+    ctx.drawImage(videoElement, 0, 0, canvasElement.width, canvasElement.height);
+    
+    return {
+        data: canvasElement.toDataURL("image/jpeg", 0.8),
         mimeType: "image/jpeg"
     };
 }
