@@ -41,6 +41,7 @@ public class JarvisScreenHelper {
     }
 
     private static final String TAG = "JarvisScreenHelper";
+    private static final String SELF_PACKAGE = "com.vamshi.ai";
     private static final int MAX_SCREENSHOT_DIM = 1280;
     private static final int JPEG_QUALITY = 80;
     private static final int MAX_TEXT_CHARS = 3200;
@@ -60,20 +61,27 @@ public class JarvisScreenHelper {
     public static void captureBase64ForAgent(final Context context, final ScreenshotBase64Callback callback) {
         if (callback == null) return;
         final AtomicBoolean done = new AtomicBoolean(false);
+        final VamshiAccessibilityService service = VamshiAccessibilityService.getInstance();
 
         if (JarvisScreenProjectionHelper.isActive() && context != null) {
             JarvisScreenProjectionHelper.captureBitmap(context.getApplicationContext(), (bmp, err) -> {
                 if (bmp != null && done.compareAndSet(false, true)) {
                     byte[] jpeg = resizeAndCompress(bmp);
                     callback.onCaptured("data:image/jpeg;base64," + Base64.encodeToString(jpeg, Base64.NO_WRAP));
-                } else if (done.compareAndSet(false, true)) {
-                    callback.onCaptured(null);
+                } else if (!done.get()) {
+                    captureViaAccessibility(service, done, callback);
                 }
             });
             return;
         }
 
-        VamshiAccessibilityService service = VamshiAccessibilityService.getInstance();
+        captureViaAccessibility(service, done, callback);
+    }
+
+    private static void captureViaAccessibility(
+            final VamshiAccessibilityService service,
+            final AtomicBoolean done,
+            final ScreenshotBase64Callback callback) {
         if (service != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             final Runnable timeout = () -> {
                 if (done.compareAndSet(false, true)) callback.onCaptured(null);
@@ -111,7 +119,9 @@ public class JarvisScreenHelper {
             return;
         }
 
-        callback.onCaptured(null);
+        if (done.compareAndSet(false, true)) {
+            callback.onCaptured(null);
+        }
     }
 
     public static void analyzeScreen(
@@ -339,22 +349,43 @@ public class JarvisScreenHelper {
         try {
             List<AccessibilityWindowInfo> windows = service.getWindows();
             if (windows != null && !windows.isEmpty()) {
+                // Pass 1: Active non-self application window.
                 for (AccessibilityWindowInfo win : windows) {
                     if (win == null || win.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
                     if (!win.isActive()) continue;
                     AccessibilityNodeInfo root = win.getRoot();
                     if (root != null) {
                         try {
+                            CharSequence pkg = root.getPackageName();
+                            if (pkg != null && SELF_PACKAGE.equals(pkg.toString())) continue;
                             collectNodeText(root, sb, 0);
                         } finally {
                             safeRecycle(root);
                         }
                     }
                 }
+                // Pass 2: Any non-self application window (if active check missed).
                 if (sb.length() < 40) {
                     for (AccessibilityWindowInfo win : windows) {
                         if (win == null || win.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
                         if (win.isActive()) continue;
+                        AccessibilityNodeInfo root = win.getRoot();
+                        if (root != null) {
+                            try {
+                                CharSequence pkg = root.getPackageName();
+                                if (pkg != null && SELF_PACKAGE.equals(pkg.toString())) continue;
+                                collectNodeText(root, sb, 0);
+                            } finally {
+                                safeRecycle(root);
+                            }
+                        }
+                    }
+                }
+                // Pass 3: Fallback to any active application window (including self if no other app open).
+                if (sb.length() == 0) {
+                    for (AccessibilityWindowInfo win : windows) {
+                        if (win == null || win.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
+                        if (!win.isActive()) continue;
                         AccessibilityNodeInfo root = win.getRoot();
                         if (root != null) {
                             try {
@@ -387,6 +418,7 @@ public class JarvisScreenHelper {
 
     private static void collectNodeText(AccessibilityNodeInfo node, StringBuilder sb, int depth) {
         if (node == null || depth > 22 || sb.length() >= MAX_TEXT_CHARS) return;
+        if (!node.isVisibleToUser()) return;
         appendClean(sb, node.getText());
         appendClean(sb, node.getContentDescription());
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -423,11 +455,15 @@ public class JarvisScreenHelper {
             int nw = Math.max(1, Math.round(w * scale));
             int nh = Math.max(1, Math.round(h * scale));
             out = Bitmap.createScaledBitmap(bitmap, nw, nh, true);
-            bitmap.recycle();
+            if (out != bitmap && !bitmap.isRecycled()) {
+                bitmap.recycle();
+            }
         }
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         out.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, baos);
-        out.recycle();
+        if (!out.isRecycled()) {
+            out.recycle();
+        }
         return baos.toByteArray();
     }
 
