@@ -62,7 +62,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
     private static final long SPEECH_TIMEOUT_MS = 25000;
     private static final long LISTEN_WATCHDOG_MS = 20000;
     private static final long CONVERSATION_TIMEOUT_MS = 12000;
-    private static final int MAX_AGENT_STEPS = 8;
+    private static final int MAX_AGENT_STEPS = 10;
 
     private static final String BASE_URL = "https://vamshi-backend-y6ja.onrender.com";
     private static final String ASSIST_URL = BASE_URL + "/assist";
@@ -103,6 +103,8 @@ public class VamshiForegroundService extends Service implements RecognitionListe
 
     private volatile boolean agentRunning = false;
     private volatile boolean agentCancelled = false;
+    private volatile int agentRunSeq = 0;
+    private volatile boolean manualStopRequested = false;
 
     private boolean callRinging = false;
     private boolean callActiveOffhook = false;
@@ -270,6 +272,26 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                 == PackageManager.PERMISSION_GRANTED;
 
         String controlExtra = intent != null ? intent.getStringExtra("control") : null;
+        if ("stop_service".equals(controlExtra)) {
+            manualStopRequested = true;
+            stopAutonomousAgent(false);
+            listeningEnabled = false;
+            endConversationMode();
+            clearListeningCallbacks();
+            destroyRecognizerSafely();
+            JarvisScreenProjectionHelper.stop();
+            if (handler != null) {
+                handler.removeCallbacksAndMessages(null);
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } else {
+                stopForeground(true);
+            }
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        manualStopRequested = false;
         if ("stop_screen_share".equals(controlExtra)) {
             JarvisScreenProjectionHelper.stop();
         } else if ("stop_agent".equals(controlExtra)) {
@@ -667,7 +689,6 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                 || t.equals("no thanks")
                 || t.equals("nothing");
     }
-
     private void onSpeechFinished(String utteranceId) {
         if (!activeUtteranceId.equals(utteranceId)) {
             return;
@@ -1397,8 +1418,8 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             });
         }, "vamshi-briefing").start();
     }
-
     private void stopAutonomousAgent(boolean speakStatus) {
+        agentRunSeq++;
         agentCancelled = true;
         agentRunning = false;
         JarvisOverlayHelper.hide();
@@ -1422,6 +1443,42 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         return resultHolder[0];
     }
 
+    private void waitForAppLaunchSettle(int runId, String prevFgPkg, long maxWaitMs) {
+        long start = System.currentTimeMillis();
+        String selfPkg = getPackageName();
+        while ((System.currentTimeMillis() - start) < maxWaitMs) {
+            if (agentCancelled || runId != agentRunSeq) return;
+            String cur = VamshiAccessibilityService.getForegroundPackage();
+            boolean outsideSelf = !cur.isEmpty() && !selfPkg.equals(cur);
+            boolean pkgChanged = prevFgPkg != null && !prevFgPkg.isEmpty() && !prevFgPkg.equals(cur);
+            if (outsideSelf && (selfPkg.equals(prevFgPkg) || pkgChanged || prevFgPkg == null || prevFgPkg.isEmpty())) {
+                try {
+                    Thread.sleep(550);
+                } catch (InterruptedException ignored) {}
+                return;
+            }
+            try {
+                Thread.sleep(200);
+            } catch (InterruptedException ignored) {
+                return;
+            }
+        }
+    }
+
+    private boolean isStepFailureOutcome(String outcome) {
+        if (outcome == null) return true;
+        String lower = outcome.toLowerCase(Locale.US);
+        return lower.contains("not found")
+                || lower.contains("failed")
+                || lower.contains("no active input")
+                || lower.contains("could not")
+                || lower.contains("unsupported")
+                || lower.contains("missing")
+                || lower.contains("error")
+                || lower.contains("unavailable")
+                || lower.contains("permission");
+    }
+
     private void runAutonomousAgentLoop(final String goal, final String initialActionJson) {
         if (!VamshiAccessibilityService.isRunning()) {
             VamshiAccessibilityService.tryAutoHealAccessibility(this);
@@ -1430,9 +1487,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             emitActionOutput("Accessibility is turned off, so I cannot touch inside apps yet. Open Vamshi and tap Access to enable it.", true);
             return;
         }
-        if (agentRunning) {
-            agentCancelled = true;
-        }
+        final int runId = ++agentRunSeq;
         agentRunning = true;
         agentCancelled = false;
         endConversationMode();
@@ -1447,27 +1502,41 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             JSONArray history = new JSONArray();
             String finalReply = null;
             boolean succeeded = false;
+            boolean lastStepFailed = false;
+            int nullActionCount = 0;
 
             try {
-                if (initialActionJson != null && !initialActionJson.isEmpty() && !agentCancelled) {
+                if (initialActionJson != null && !initialActionJson.isEmpty()
+                        && !agentCancelled && runId == agentRunSeq) {
                     try {
                         JSONObject initAct = new JSONObject(initialActionJson);
                         String initType = initAct.optString("type", "");
                         if (!initType.isEmpty() && !"done".equals(initType) && !"fail".equals(initType)) {
+                            String fgBefore = VamshiAccessibilityService.getForegroundPackage();
                             String stepOutcome = executeAgentStepAction(initAct);
+                            lastStepFailed = isStepFailureOutcome(stepOutcome);
                             history.put("Initial " + initAct.toString() + " => " + stepOutcome);
-                            Thread.sleep(1500);
+                            if ("open_app".equals(initType)
+                                    || "open_url".equals(initType)
+                                    || "youtube_search".equals(initType)) {
+                                waitForAppLaunchSettle(runId, fgBefore, 3200L);
+                            } else {
+                                Thread.sleep(900);
+                            }
                         }
                     } catch (Exception ignored) {}
                 }
 
-                for (int step = 1; step <= MAX_AGENT_STEPS && !agentCancelled; step++) {
+                for (int step = 1; step <= MAX_AGENT_STEPS && !agentCancelled && runId == agentRunSeq; step++) {
                     String fgPkg = VamshiAccessibilityService.getForegroundPackage();
                     String uiTree = VamshiAccessibilityService.extractInteractiveSummary();
                     String screenText = JarvisScreenHelper.extractAllScreenText(VamshiAccessibilityService.getInstance());
+                    int[] dims = VamshiAccessibilityService.getScreenDimensions();
                     String screenshotB64 = null;
 
-                    if (uiTree.length() < 120) {
+                    if (uiTree.length() < 180
+                            || lastStepFailed
+                            || (step == 1 && JarvisScreenProjectionHelper.isActive())) {
                         screenshotB64 = captureAgentScreenshotBase64();
                     }
 
@@ -1479,6 +1548,10 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                     payload.put("fgPackage", fgPkg);
                     payload.put("uiTree", uiTree);
                     payload.put("screenText", screenText);
+                    if (dims != null && dims.length == 2) {
+                        payload.put("screenWidth", dims[0]);
+                        payload.put("screenHeight", dims[1]);
+                    }
                     payload.put("languagePref", JarvisPrefs.getLanguagePref(this));
                     if (screenshotB64 != null && !screenshotB64.isEmpty()) {
                         payload.put("image", screenshotB64);
@@ -1487,7 +1560,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                     JarvisOverlayHelper.update(this, "Step " + step + "/" + MAX_AGENT_STEPS + ": Thinking...");
 
                     String respStr = postJsonSync(AGENT_STEP_URL, payload);
-                    if (agentCancelled) break;
+                    if (agentCancelled || runId != agentRunSeq) break;
 
                     if (respStr == null || respStr.isEmpty()) {
                         finalReply = "Lost connection to brain mid-task, sir.";
@@ -1510,10 +1583,20 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                         break;
                     }
                     if (action == null) {
-                        finalReply = !reply.isEmpty() ? reply : "Finished, sir.";
-                        succeeded = true;
+                        nullActionCount++;
+                        if (nullActionCount == 1) {
+                            lastStepFailed = true;
+                            history.put("Step " + step + ": Planner returned empty action; waited 1s");
+                            Thread.sleep(1000);
+                            continue;
+                        }
+                        succeeded = false;
+                        finalReply = !reply.isEmpty()
+                                ? reply
+                                : "I could not figure out the next tap on this screen, sir.";
                         break;
                     }
+                    nullActionCount = 0;
 
                     String actType = action.optString("type", "");
                     if ("done".equals(actType)) {
@@ -1527,27 +1610,37 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                         break;
                     }
 
+                    String fgBefore = VamshiAccessibilityService.getForegroundPackage();
                     String outcome = executeAgentStepAction(action);
+                    lastStepFailed = isStepFailureOutcome(outcome);
                     history.put("Step " + step + ": " + action.toString() + " => " + outcome);
 
-                    long waitMs = 1100;
                     if ("open_app".equals(actType) || "youtube_search".equals(actType) || "open_url".equals(actType)) {
-                        waitMs = 1800;
+                        waitForAppLaunchSettle(runId, fgBefore, 3200L);
                     } else if ("wait".equals(actType)) {
-                        waitMs = Math.min(3500, Math.max(500, action.optLong("ms", 1400)));
+                        long waitMs = Math.min(3500, Math.max(500, action.optLong("ms", 1400)));
+                        Thread.sleep(waitMs);
+                    } else if ("type_text".equals(actType) || "tap_text".equals(actType) || "tap_xy".equals(actType)) {
+                        Thread.sleep(1350);
+                    } else {
+                        Thread.sleep(1100);
                     }
-                    Thread.sleep(waitMs);
                 }
             } catch (Exception e) {
                 finalReply = "Agent error: " + e.getClass().getSimpleName();
             } finally {
-                boolean wasCancelled = agentCancelled;
-                agentRunning = false;
-                JarvisOverlayHelper.hide();
+                boolean isCurrentRun = (runId == agentRunSeq);
+                boolean wasCancelled = agentCancelled || !isCurrentRun;
+                if (isCurrentRun) {
+                    agentRunning = false;
+                    JarvisOverlayHelper.hide();
+                }
                 if (!wasCancelled) {
                     final String outText = (finalReply != null && !finalReply.isEmpty())
                             ? finalReply
-                            : "Completed all steps I could reach, sir.";
+                            : (succeeded
+                                    ? "Done, sir."
+                                    : "I could not finish the whole task automatically, sir. Stopped on the current screen.");
                     final boolean okChime = succeeded;
                     handler.post(() -> {
                         if (okChime) {
@@ -1595,12 +1688,10 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                 return ok ? ("Scrolled " + dir) : ("Could not scroll " + dir);
             }
             case "go_back": {
-                DeviceControlHelper.goBack();
-                return "Pressed back";
+                return DeviceControlHelper.goBack();
             }
             case "go_home": {
-                DeviceControlHelper.goHome(this);
-                return "Went home";
+                return DeviceControlHelper.goHome(this);
             }
             case "wait": {
                 return "Waited";
@@ -1618,6 +1709,54 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             case "open_url": {
                 String u = action.optString("url", "").trim();
                 return DeviceControlHelper.openUrl(this, u);
+            }
+            case "flashlight": {
+                boolean on = !"off".equalsIgnoreCase(action.optString("state", "on"));
+                return DeviceControlHelper.setFlashlight(this, on);
+            }
+            case "volume": {
+                return DeviceControlHelper.adjustVolume(this, action.optString("direction", "up"));
+            }
+            case "battery": {
+                return DeviceControlHelper.getBatteryStatus(this);
+            }
+            case "alarm": {
+                return DeviceControlHelper.setAlarm(
+                        this,
+                        action.optInt("hour", -1),
+                        action.optInt("minute", 0),
+                        action.optString("label", ""));
+            }
+            case "timer": {
+                return DeviceControlHelper.setTimer(
+                        this,
+                        action.optInt("seconds", 0),
+                        action.optString("label", ""));
+            }
+            case "screenshot": {
+                return DeviceControlHelper.takeScreenshot();
+            }
+            case "create_file": {
+                return FileControlHelper.createOrWriteFile(
+                        this,
+                        action.optString("path", "").trim(),
+                        action.optString("content", ""),
+                        action.optBoolean("append", false));
+            }
+            case "read_file": {
+                return FileControlHelper.readFile(this, action.optString("path", "").trim());
+            }
+            case "list_files": {
+                return FileControlHelper.listFiles(this, action.optString("path", "").trim());
+            }
+            case "search_files": {
+                return FileControlHelper.searchFiles(
+                        this,
+                        action.optString("query", "").trim(),
+                        action.optString("path", "").trim());
+            }
+            case "delete_file": {
+                return FileControlHelper.deleteFile(this, action.optString("path", "").trim());
             }
             default:
                 return "Unsupported step type: " + type;
@@ -1742,7 +1881,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                     runAutonomousAgentLoop(finalAgentGoal, finalAction != null ? finalAction : "");
                 } else if (finalAction != null) {
                     endConversationMode();
-                    runAiAction(finalAction);
+                    runAiAction(finalAction, finalReply);
                 } else {
                     String out = finalReply != null ? finalReply : "I hit a snag there, sir.";
                     emitActionOutput(out, true);
@@ -1777,6 +1916,10 @@ public class VamshiForegroundService extends Service implements RecognitionListe
         }
     }
     private void runAiAction(String actionJson) {
+        runAiAction(actionJson, null);
+    }
+
+    private void runAiAction(String actionJson, String fallbackReply) {
         try {
             JSONObject action = new JSONObject(actionJson);
             String type = action.optString("type", "");
@@ -2027,16 +2170,30 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                     return;
                 }
                 default:
+                    if (("none".equalsIgnoreCase(type) || type.isEmpty())
+                            && fallbackReply != null && !fallbackReply.trim().isEmpty()) {
+                        emitActionOutput(fallbackReply.trim(), true);
+                        return;
+                    }
                     executeAction(
                             type,
                             action.optString("contact", ""),
                             action.optString("message", ""),
                             action.optString("app", ""),
-                            action.optString("destination", ""));
+                            action.optString("destination", ""),
+                            fallbackReply);
             }
         } catch (Exception e) {
             speak("Action error: " + e.getClass().getSimpleName());
         }
+    }
+    private void executeAction(
+            String type,
+            String contact,
+            String msg,
+            String appName,
+            String destination) {
+        executeAction(type, contact, msg, appName, destination, null);
     }
 
     private void executeAction(
@@ -2044,7 +2201,8 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             String contact,
             String msg,
             String appName,
-            String destination) {
+            String destination,
+            String fallbackReply) {
         switch (type) {
             case "whatsapp":
                 if (contact == null || contact.trim().isEmpty()) {
@@ -2066,7 +2224,11 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                 navigateWithMaps(destination);
                 break;
             default:
-                speak("Sorry, I could not perform that action.");
+                if (fallbackReply != null && !fallbackReply.trim().isEmpty()) {
+                    emitActionOutput(fallbackReply.trim(), true);
+                } else {
+                    emitActionOutput("Sorry, I could not perform that action.", true);
+                }
                 break;
         }
     }
@@ -2501,6 +2663,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             if (resumeListeningAfter) restartListeningSoon();
             return;
         }
+        pendingSpeech = null;
         handler.removeCallbacks(conversationTimeoutRunnable);
         clearListeningCallbacks();
         destroyRecognizerSafely();
@@ -2617,10 +2780,12 @@ public class VamshiForegroundService extends Service implements RecognitionListe
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
-        try {
-            Intent restartIntent = new Intent(this, VamshiForegroundService.class);
-            ContextCompat.startForegroundService(this, restartIntent);
-        } catch (Exception ignored) {}
+        if (!manualStopRequested) {
+            try {
+                Intent restartIntent = new Intent(this, VamshiForegroundService.class);
+                ContextCompat.startForegroundService(this, restartIntent);
+            } catch (Exception ignored) {}
+        }
         super.onTaskRemoved(rootIntent);
     }
 
@@ -2653,10 +2818,12 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             } catch (Exception ignored) {}
             textToSpeech = null;
         }
-        try {
-            Intent restartIntent = new Intent(this, VamshiForegroundService.class);
-            ContextCompat.startForegroundService(this, restartIntent);
-        } catch (Exception ignored) {}
+        if (!manualStopRequested) {
+            try {
+                Intent restartIntent = new Intent(this, VamshiForegroundService.class);
+                ContextCompat.startForegroundService(this, restartIntent);
+            } catch (Exception ignored) {}
+        }
         super.onDestroy();
     }
 
