@@ -136,6 +136,11 @@ public class VamshiNotificationListenerService extends NotificationListenerServi
         boolean isSensitive = SENSITIVE_PATTERN.matcher(combined).find();
         recordNotification(appLabel, title, isSensitive ? "[Sensitive OTP hidden]" : text);
 
+        // Respect phone Silent / Vibrate mode before speaking aloud.
+        if (audioManager != null && audioManager.getRingerMode() != AudioManager.RINGER_MODE_NORMAL) {
+            return;
+        }
+
         // When Smart Notification Filtering is ON, skip marketing spam & low-priority noise.
         if (JarvisPrefs.isSmartNotifsEnabled(this)) {
             if (Notification.CATEGORY_PROMO.equals(notification.category)
