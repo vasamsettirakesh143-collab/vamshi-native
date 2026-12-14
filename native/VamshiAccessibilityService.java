@@ -4,18 +4,22 @@ import android.Manifest;
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.accessibilityservice.GestureDescription;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Path;
 import android.graphics.Rect;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.util.DisplayMetrics;
+import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
@@ -24,15 +28,19 @@ import androidx.core.content.ContextCompat;
 
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class VamshiAccessibilityService extends AccessibilityService {
 
     private static volatile VamshiAccessibilityService instance;
 
+    private static final String SELF_PACKAGE = "com.vamshi.ai";
     private static final String YOUTUBE_PACKAGE = "com.google.android.youtube";
     private static final long SEARCH_TIMEOUT_MS = 12000;
-    private static final int MAX_DEPTH = 18;
-    private static final int MAX_INTERACTIVE_CHARS = 3200;
+    private static final int MAX_DEPTH = 20;
+    private static final int MAX_INTERACTIVE_CHARS = 3800;
 
     private static volatile String pendingYouTubeSearch = null;
     private static volatile boolean youtubeSearchRunning = false;
@@ -90,6 +98,92 @@ public class VamshiAccessibilityService extends AccessibilityService {
         }
     }
 
+    @SuppressWarnings("deprecation")
+    public static int[] getScreenDimensions() {
+        int width = 1080;
+        int height = 2400;
+        if (instance == null) {
+            return new int[]{width, height};
+        }
+        try {
+            WindowManager wm = (WindowManager) instance.getSystemService(Context.WINDOW_SERVICE);
+            if (wm != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    Rect b = wm.getCurrentWindowMetrics().getBounds();
+                    if (b.width() > 0 && b.height() > 0) {
+                        return new int[]{b.width(), b.height()};
+                    }
+                } else {
+                    DisplayMetrics dm = new DisplayMetrics();
+                    android.view.Display d = wm.getDefaultDisplay();
+                    if (d != null) {
+                        d.getRealMetrics(dm);
+                        if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+                            return new int[]{dm.widthPixels, dm.heightPixels};
+                        }
+                    }
+                }
+            }
+            DisplayMetrics dm = instance.getResources().getDisplayMetrics();
+            if (dm != null && dm.widthPixels > 0 && dm.heightPixels > 0) {
+                return new int[]{dm.widthPixels, dm.heightPixels};
+            }
+        } catch (Exception ignored) {}
+        return new int[]{width, height};
+    }
+
+    private AccessibilityNodeInfo getActiveAppRoot(boolean preferNonSelf) {
+        try {
+            List<AccessibilityWindowInfo> windows = getWindows();
+            if (windows != null && !windows.isEmpty()) {
+                AccessibilityNodeInfo firstAppRoot = null;
+                AccessibilityNodeInfo activeAppRoot = null;
+                for (AccessibilityWindowInfo w : windows) {
+                    if (w == null || w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) {
+                        continue;
+                    }
+                    AccessibilityNodeInfo root = w.getRoot();
+                    if (root == null) continue;
+                    CharSequence pkgSeq = root.getPackageName();
+                    String pkg = pkgSeq != null ? pkgSeq.toString() : "";
+                    boolean isSelf = SELF_PACKAGE.equals(pkg);
+
+                    if (preferNonSelf && !isSelf) {
+                        if (w.isActive()) {
+                            safeRecycle(firstAppRoot);
+                            safeRecycle(activeAppRoot);
+                            return root;
+                        }
+                        if (firstAppRoot == null) {
+                            firstAppRoot = root;
+                            continue;
+                        }
+                    } else if (!preferNonSelf && w.isActive()) {
+                        safeRecycle(firstAppRoot);
+                        safeRecycle(activeAppRoot);
+                        return root;
+                    } else if (activeAppRoot == null && w.isActive()) {
+                        activeAppRoot = root;
+                        continue;
+                    }
+                    safeRecycle(root);
+                }
+                if (firstAppRoot != null) {
+                    safeRecycle(activeAppRoot);
+                    return firstAppRoot;
+                }
+                if (activeAppRoot != null) {
+                    return activeAppRoot;
+                }
+            }
+        } catch (Exception ignored) {}
+        try {
+            return getRootInActiveWindow();
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     private void scheduleStep(long delayMs, Runnable action) {
         if (callbackScheduled) return;
         callbackScheduled = true;
@@ -118,7 +212,22 @@ public class VamshiAccessibilityService extends AccessibilityService {
         if (instance == null || query == null || query.trim().isEmpty()) {
             return false;
         }
-        pendingYouTubeSearch = query.trim();
+        String cleanQuery = query.trim();
+
+        // Priority 1: Direct YouTube Search Deep Link (instant, reliable across all YouTube versions).
+        try {
+            Uri searchUri = Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(cleanQuery));
+            Intent ytIntent = new Intent(Intent.ACTION_VIEW, searchUri);
+            ytIntent.setPackage(YOUTUBE_PACKAGE);
+            ytIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            if (ytIntent.resolveActivity(instance.getPackageManager()) != null) {
+                instance.startActivity(ytIntent);
+                return true;
+            }
+        } catch (Exception ignored) {}
+
+        // Priority 2: Launch YouTube app & drive UI via Accessibility.
+        pendingYouTubeSearch = cleanQuery;
         youtubeSearchRunning = true;
         searchStartTime = System.currentTimeMillis();
 
@@ -146,7 +255,7 @@ public class VamshiAccessibilityService extends AccessibilityService {
             finishYouTubeSearch();
             return;
         }
-        AccessibilityNodeInfo root = getRootInActiveWindow();
+        AccessibilityNodeInfo root = getActiveAppRoot(true);
         if (root == null) {
             retryYouTubeSearch();
             return;
@@ -157,7 +266,7 @@ public class VamshiAccessibilityService extends AccessibilityService {
                 enterYouTubeSearch(editable);
                 return;
             }
-            AccessibilityNodeInfo searchBtn = findNode(root, "search");
+            AccessibilityNodeInfo searchBtn = findNode(root, "search", false);
             if (searchBtn != null && clickNodeOrGesture(searchBtn)) {
                 scheduleStep(700, this::fillYouTubeSearchBox);
                 return;
@@ -174,7 +283,7 @@ public class VamshiAccessibilityService extends AccessibilityService {
             finishYouTubeSearch();
             return;
         }
-        AccessibilityNodeInfo root = getRootInActiveWindow();
+        AccessibilityNodeInfo root = getActiveAppRoot(true);
         if (root == null) {
             retryYouTubeSearch();
             return;
@@ -182,7 +291,7 @@ public class VamshiAccessibilityService extends AccessibilityService {
         try {
             AccessibilityNodeInfo editable = findEditableNode(root);
             if (editable == null) {
-                editable = findNode(root, "search youtube");
+                editable = findNode(root, "search youtube", false);
             }
             if (editable == null) {
                 retryYouTubeSearch();
@@ -210,7 +319,7 @@ public class VamshiAccessibilityService extends AccessibilityService {
 
     private void submitYouTubeSearch() {
         if (!youtubeSearchRunning || pendingYouTubeSearch == null) return;
-        AccessibilityNodeInfo root = getRootInActiveWindow();
+        AccessibilityNodeInfo root = getActiveAppRoot(true);
         if (root == null) {
             retryYouTubeSearch();
             return;
@@ -227,12 +336,12 @@ public class VamshiAccessibilityService extends AccessibilityService {
                 }
             }
             if (onSearchScreen) {
-                AccessibilityNodeInfo search = findNode(root, "search");
+                AccessibilityNodeInfo search = findNode(root, "search", true);
                 if (search != null && clickNodeOrGesture(search)) {
                     finishYouTubeSearch();
                     return;
                 }
-                AccessibilityNodeInfo go = findNode(root, "go");
+                AccessibilityNodeInfo go = findNode(root, "go", true);
                 if (go != null && clickNodeOrGesture(go)) {
                     finishYouTubeSearch();
                     return;
@@ -263,28 +372,36 @@ public class VamshiAccessibilityService extends AccessibilityService {
         callbackScheduled = false;
     }
 
-    private AccessibilityNodeInfo findNode(AccessibilityNodeInfo node, String target) {
+    private AccessibilityNodeInfo findNode(AccessibilityNodeInfo node, String target, boolean skipEditable) {
         if (node == null || target == null) return null;
         String targetLower = target.toLowerCase(Locale.US);
 
-        CharSequence text = node.getText();
-        if (text != null && text.toString().toLowerCase(Locale.US).contains(targetLower)) {
-            return node;
-        }
-        CharSequence description = node.getContentDescription();
-        if (description != null && description.toString().toLowerCase(Locale.US).contains(targetLower)) {
-            return node;
-        }
-        String viewId = node.getViewIdResourceName();
-        if (viewId != null && viewId.toLowerCase(Locale.US).contains(targetLower)) {
-            return node;
+        if (!(skipEditable && node.isEditable()) && node.isVisibleToUser()) {
+            CharSequence text = node.getText();
+            if (text != null && text.toString().toLowerCase(Locale.US).contains(targetLower)) {
+                return node;
+            }
+            CharSequence description = node.getContentDescription();
+            if (description != null && description.toString().toLowerCase(Locale.US).contains(targetLower)) {
+                return node;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                CharSequence hint = node.getHintText();
+                if (hint != null && hint.toString().toLowerCase(Locale.US).contains(targetLower)) {
+                    return node;
+                }
+            }
+            String viewId = node.getViewIdResourceName();
+            if (viewId != null && viewId.toLowerCase(Locale.US).contains(targetLower)) {
+                return node;
+            }
         }
 
         int count = node.getChildCount();
         for (int i = 0; i < count; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child == null) continue;
-            AccessibilityNodeInfo result = findNode(child, target);
+            AccessibilityNodeInfo result = findNode(child, target, skipEditable);
             if (result != null) {
                 if (result != child) safeRecycle(child);
                 return result;
@@ -294,8 +411,102 @@ public class VamshiAccessibilityService extends AccessibilityService {
         return null;
     }
 
+    private static class ScoredNode {
+        AccessibilityNodeInfo node;
+        int score;
+    }
+
+    private void findBestMatchNode(AccessibilityNodeInfo node, String targetLower, ScoredNode best, int depth) {
+        if (node == null || depth > MAX_DEPTH || !node.isVisibleToUser()) return;
+
+        int score = scoreNodeMatch(node, targetLower);
+        if (score > best.score) {
+            if (best.node != null) safeRecycle(best.node);
+            best.node = AccessibilityNodeInfo.obtain(node);
+            best.score = score;
+        }
+
+        int count = node.getChildCount();
+        for (int i = 0; i < count; i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child == null) continue;
+            findBestMatchNode(child, targetLower, best, depth + 1);
+            safeRecycle(child);
+        }
+    }
+
+    private int scoreNodeMatch(AccessibilityNodeInfo node, String targetLower) {
+        String text = node.getText() != null ? node.getText().toString().trim().toLowerCase(Locale.US) : "";
+        String desc = node.getContentDescription() != null
+                ? node.getContentDescription().toString().trim().toLowerCase(Locale.US) : "";
+        String hint = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.getHintText() != null)
+                ? node.getHintText().toString().trim().toLowerCase(Locale.US) : "";
+        String viewId = node.getViewIdResourceName() != null
+                ? node.getViewIdResourceName().toLowerCase(Locale.US) : "";
+        String shortId = viewId.contains("/") ? viewId.substring(viewId.lastIndexOf('/') + 1) : viewId;
+
+        int matchScore = 0;
+        if (text.equals(targetLower) || desc.equals(targetLower)) {
+            matchScore = 100;
+        } else if (text.startsWith(targetLower) || desc.startsWith(targetLower)) {
+            matchScore = 80;
+        } else if (text.contains(targetLower) || desc.contains(targetLower)) {
+            matchScore = 65;
+        } else if (hint.equals(targetLower) || shortId.equals(targetLower)) {
+            matchScore = 55;
+        } else if (hint.contains(targetLower) || shortId.contains(targetLower)) {
+            matchScore = 45;
+        } else if (node.isClickable()) {
+            String snippet = collectChildLabelSnippet(node, 0).toLowerCase(Locale.US);
+            if (snippet.equals(targetLower)) {
+                matchScore = 85;
+            } else if (snippet.contains(targetLower)) {
+                matchScore = 58;
+            }
+        }
+
+        if (matchScore == 0) return 0;
+
+        if (hasClickableAncestor(node)) {
+            matchScore += 25;
+        }
+        Rect r = new Rect();
+        node.getBoundsInScreen(r);
+        int[] dims = getScreenDimensions();
+        if (!r.isEmpty() && r.centerX() > 0 && r.centerY() > 0
+                && r.centerX() < dims[0] && r.centerY() < dims[1]) {
+            matchScore += 15;
+        } else {
+            matchScore -= 40;
+        }
+        if (!node.isEnabled()) {
+            matchScore -= 30;
+        }
+        return matchScore;
+    }
+
+    private boolean hasClickableAncestor(AccessibilityNodeInfo node) {
+        if (node == null) return false;
+        if (node.isClickable()) return true;
+        AccessibilityNodeInfo current = node.getParent();
+        int hops = 0;
+        while (current != null && hops < 5) {
+            boolean clickable = current.isClickable();
+            AccessibilityNodeInfo parent = current.getParent();
+            safeRecycle(current);
+            if (clickable) {
+                safeRecycle(parent);
+                return true;
+            }
+            current = parent;
+            hops++;
+        }
+        if (current != null) safeRecycle(current);
+        return false;
+    }
+
     private AccessibilityNodeInfo findEditableNode(AccessibilityNodeInfo node) {
-        if (node == null) return null;
+        if (node == null || !node.isVisibleToUser()) return null;
         if (node.isEditable()) return node;
         int count = node.getChildCount();
         for (int i = 0; i < count; i++) {
@@ -327,6 +538,7 @@ public class VamshiAccessibilityService extends AccessibilityService {
             current = parent;
             hops++;
         }
+        if (current != null && current != node) safeRecycle(current);
         Rect bounds = new Rect();
         node.getBoundsInScreen(bounds);
         if (!bounds.isEmpty() && bounds.centerX() > 0 && bounds.centerY() > 0) {
@@ -334,24 +546,35 @@ public class VamshiAccessibilityService extends AccessibilityService {
         }
         return false;
     }
-
     public static boolean clickText(String text) {
         if (instance == null || text == null || text.trim().isEmpty()) {
             return false;
         }
-        AccessibilityNodeInfo root = instance.getRootInActiveWindow();
+        AccessibilityNodeInfo root = instance.getActiveAppRoot(true);
         if (root == null) return false;
         try {
             String target = text.trim();
+            ScoredNode best = new ScoredNode();
+            instance.findBestMatchNode(root, target.toLowerCase(Locale.US), best, 0);
+            if (best.node != null) {
+                try {
+                    if (instance.clickNodeOrGesture(best.node)) {
+                        return true;
+                    }
+                } finally {
+                    safeRecycle(best.node);
+                }
+            }
+
             List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByText(target);
             if (nodes != null && !nodes.isEmpty()) {
                 for (AccessibilityNodeInfo node : nodes) {
-                    if (instance.clickNodeOrGesture(node)) {
+                    if (node != null && node.isVisibleToUser() && instance.clickNodeOrGesture(node)) {
                         return true;
                     }
                 }
             }
-            AccessibilityNodeInfo fallback = instance.findNode(root, target);
+            AccessibilityNodeInfo fallback = instance.findNode(root, target, false);
             if (fallback != null) {
                 return instance.clickNodeOrGesture(fallback);
             }
@@ -365,24 +588,94 @@ public class VamshiAccessibilityService extends AccessibilityService {
         return typeText(text, -1, -1, false);
     }
 
+    private boolean pasteTextIntoNode(AccessibilityNodeInfo node, String text) {
+        if (node == null || text == null) return false;
+        final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicBoolean copied = new AtomicBoolean(false);
+        Runnable clipTask = () -> {
+            try {
+                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText("vamshi_input", text));
+                    copied.set(true);
+                }
+            } catch (Exception ignored) {
+            } finally {
+                latch.countDown();
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            clipTask.run();
+        } else {
+            handler.post(clipTask);
+            try { latch.await(500, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+        }
+        if (!copied.get()) return false;
+        return node.performAction(AccessibilityNodeInfo.ACTION_PASTE);
+    }
+
+    private boolean tryClickImeWindowAction() {
+        try {
+            List<AccessibilityWindowInfo> windows = getWindows();
+            if (windows == null) return false;
+            for (AccessibilityWindowInfo w : windows) {
+                if (w == null || w.getType() != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue;
+                AccessibilityNodeInfo imeRoot = w.getRoot();
+                if (imeRoot == null) continue;
+                try {
+                    String[] keys = new String[]{"search", "go", "send", "done", "enter", "next"};
+                    for (String k : keys) {
+                        AccessibilityNodeInfo keyNode = findNode(imeRoot, k, true);
+                        if (keyNode != null && clickNodeOrGesture(keyNode)) {
+                            return true;
+                        }
+                    }
+                    Rect imeBounds = new Rect();
+                    w.getBoundsInScreen(imeBounds);
+                    if (!imeBounds.isEmpty() && imeBounds.width() > 200 && imeBounds.height() > 120) {
+                        int actionX = Math.round(imeBounds.right - imeBounds.width() * 0.085f);
+                        int actionY = Math.round(imeBounds.bottom - imeBounds.height() * 0.14f);
+                        return tapXY(actionX, actionY);
+                    }
+                } finally {
+                    safeRecycle(imeRoot);
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
     public static boolean typeText(String text, int targetX, int targetY, boolean submit) {
         if (instance == null || text == null) {
             return false;
         }
         if (targetX > 0 && targetY > 0) {
             tapXY(targetX, targetY);
-            try { Thread.sleep(320); } catch (InterruptedException ignored) {}
         }
-        AccessibilityNodeInfo root = instance.getRootInActiveWindow();
-        if (root == null) return false;
-        try {
-            AccessibilityNodeInfo focusedNode = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-            if (focusedNode == null) {
+
+        AccessibilityNodeInfo root = null;
+        AccessibilityNodeInfo focusedNode = null;
+        int attempts = (targetX > 0 && targetY > 0) ? 6 : 2;
+        for (int i = 0; i < attempts; i++) {
+            if (i > 0 || (targetX > 0 && targetY > 0)) {
+                try { Thread.sleep(200); } catch (InterruptedException ignored) {}
+            }
+            safeRecycle(root);
+            root = instance.getActiveAppRoot(true);
+            if (root == null) continue;
+            focusedNode = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            if (focusedNode == null || !focusedNode.isEditable()) {
                 focusedNode = instance.findEditableNode(root);
             }
-            if (focusedNode == null) {
-                return false;
-            }
+            if (focusedNode != null) break;
+        }
+
+        if (root == null || focusedNode == null) {
+            safeRecycle(root);
+            return false;
+        }
+
+        try {
             if (!focusedNode.isFocused()) {
                 focusedNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
                 focusedNode.performAction(AccessibilityNodeInfo.ACTION_CLICK);
@@ -392,6 +685,9 @@ public class VamshiAccessibilityService extends AccessibilityService {
                     AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
                     text);
             boolean setOk = focusedNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments);
+            if (!setOk) {
+                setOk = instance.pasteTextIntoNode(focusedNode, text);
+            }
             if (!setOk) return false;
 
             if (submit) {
@@ -401,10 +697,23 @@ public class VamshiAccessibilityService extends AccessibilityService {
                             AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId());
                     if (enterOk) return true;
                 }
-                AccessibilityNodeInfo sendBtn = instance.findNode(root, "send");
-                if (sendBtn != null && instance.clickNodeOrGesture(sendBtn)) return true;
-                AccessibilityNodeInfo searchBtn = instance.findNode(root, "search");
-                if (searchBtn != null && instance.clickNodeOrGesture(searchBtn)) return true;
+                AccessibilityNodeInfo submitRoot = instance.getActiveAppRoot(true);
+                if (submitRoot != null) {
+                    try {
+                        String[] btnLabels = new String[]{"send", "search", "go", "submit", "done"};
+                        for (String lbl : btnLabels) {
+                            AccessibilityNodeInfo btn = instance.findNode(submitRoot, lbl, true);
+                            if (btn != null && instance.clickNodeOrGesture(btn)) {
+                                return true;
+                            }
+                        }
+                    } finally {
+                        safeRecycle(submitRoot);
+                    }
+                }
+                if (instance.tryClickImeWindowAction()) {
+                    return true;
+                }
             }
             return true;
         } finally {
@@ -416,10 +725,10 @@ public class VamshiAccessibilityService extends AccessibilityService {
         if (instance == null || text == null || text.trim().isEmpty()) {
             return false;
         }
-        AccessibilityNodeInfo root = instance.getRootInActiveWindow();
+        AccessibilityNodeInfo root = instance.getActiveAppRoot(true);
         if (root == null) return false;
         try {
-            AccessibilityNodeInfo result = instance.findNode(root, text);
+            AccessibilityNodeInfo result = instance.findNode(root, text, false);
             return result != null;
         } finally {
             safeRecycle(root);
@@ -437,7 +746,32 @@ public class VamshiAccessibilityService extends AccessibilityService {
             GestureDescription gesture = new GestureDescription.Builder()
                     .addStroke(stroke)
                     .build();
-            return instance.dispatchGesture(gesture, null, null);
+
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                return instance.dispatchGesture(gesture, null, null);
+            }
+
+            final CountDownLatch latch = new CountDownLatch(1);
+            final AtomicBoolean completed = new AtomicBoolean(false);
+            boolean dispatched = instance.dispatchGesture(gesture, new GestureResultCallback() {
+                @Override
+                public void onCompleted(GestureDescription gestureDescription) {
+                    completed.set(true);
+                    latch.countDown();
+                }
+
+                @Override
+                public void onCancelled(GestureDescription gestureDescription) {
+                    completed.set(false);
+                    latch.countDown();
+                }
+            }, instance.handler);
+
+            if (!dispatched) return false;
+            try {
+                latch.await(600, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {}
+            return completed.get() || dispatched;
         } catch (Exception e) {
             return false;
         }
@@ -449,9 +783,9 @@ public class VamshiAccessibilityService extends AccessibilityService {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             try {
-                DisplayMetrics dm = instance.getResources().getDisplayMetrics();
-                int w = dm != null && dm.widthPixels > 0 ? dm.widthPixels : 1080;
-                int h = dm != null && dm.heightPixels > 0 ? dm.heightPixels : 2200;
+                int[] dims = getScreenDimensions();
+                int w = dims[0];
+                int h = dims[1];
 
                 float startX = w * 0.5f;
                 float startY = h * 0.72f;
@@ -481,13 +815,35 @@ public class VamshiAccessibilityService extends AccessibilityService {
                 GestureDescription gesture = new GestureDescription.Builder()
                         .addStroke(stroke)
                         .build();
-                if (instance.dispatchGesture(gesture, null, null)) {
-                    return true;
+
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    if (instance.dispatchGesture(gesture, null, null)) {
+                        return true;
+                    }
+                } else {
+                    final CountDownLatch latch = new CountDownLatch(1);
+                    final AtomicBoolean completed = new AtomicBoolean(false);
+                    boolean dispatched = instance.dispatchGesture(gesture, new GestureResultCallback() {
+                        @Override
+                        public void onCompleted(GestureDescription gestureDescription) {
+                            completed.set(true);
+                            latch.countDown();
+                        }
+
+                        @Override
+                        public void onCancelled(GestureDescription gestureDescription) {
+                            latch.countDown();
+                        }
+                    }, instance.handler);
+                    if (dispatched) {
+                        try { latch.await(700, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+                        return true;
+                    }
                 }
             } catch (Exception ignored) {}
         }
 
-        AccessibilityNodeInfo root = instance.getRootInActiveWindow();
+        AccessibilityNodeInfo root = instance.getActiveAppRoot(true);
         if (root == null) return false;
         try {
             int action = dir.contains("up")
@@ -517,7 +873,7 @@ public class VamshiAccessibilityService extends AccessibilityService {
         if (instance == null) return "";
         AccessibilityNodeInfo root = null;
         try {
-            root = instance.getRootInActiveWindow();
+            root = instance.getActiveAppRoot(true);
             if (root != null && root.getPackageName() != null) {
                 return root.getPackageName().toString();
             }
@@ -532,22 +888,13 @@ public class VamshiAccessibilityService extends AccessibilityService {
         if (instance == null) return "";
         AccessibilityNodeInfo root = null;
         try {
-            root = instance.getRootInActiveWindow();
-            if (root == null) {
-                List<AccessibilityWindowInfo> windows = instance.getWindows();
-                if (windows != null) {
-                    for (AccessibilityWindowInfo w : windows) {
-                        if (w != null && w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION && w.isActive()) {
-                            root = w.getRoot();
-                            break;
-                        }
-                    }
-                }
-            }
+            root = instance.getActiveAppRoot(true);
             if (root == null) return "";
+            int[] dims = getScreenDimensions();
             StringBuilder sb = new StringBuilder();
+            sb.append("[SCREEN ").append(dims[0]).append("x").append(dims[1]).append("]\n");
             int[] idx = new int[]{1};
-            collectInteractiveNodes(root, sb, 0, idx);
+            collectInteractiveNodes(root, sb, 0, idx, dims[0], dims[1]);
             return sb.toString().trim();
         } catch (Exception e) {
             return "";
@@ -556,8 +903,47 @@ public class VamshiAccessibilityService extends AccessibilityService {
         }
     }
 
-    private static void collectInteractiveNodes(AccessibilityNodeInfo node, StringBuilder sb, int depth, int[] idx) {
+    private static String collectChildLabelSnippet(AccessibilityNodeInfo node, int depth) {
+        if (node == null || depth > 4) return "";
+        StringBuilder snippet = new StringBuilder();
+        int count = Math.min(node.getChildCount(), 8);
+        for (int i = 0; i < count && snippet.length() < 60; i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child == null) continue;
+            try {
+                if (!child.isVisibleToUser()) continue;
+                CharSequence t = child.getText();
+                if (t == null || t.length() == 0) t = child.getContentDescription();
+                if (t != null && t.length() > 0) {
+                    String s = t.toString().replaceAll("\\s+", " ").trim();
+                    if (!s.isEmpty()) {
+                        if (snippet.length() > 0) snippet.append(" - ");
+                        snippet.append(s);
+                    }
+                } else {
+                    String nested = collectChildLabelSnippet(child, depth + 1);
+                    if (!nested.isEmpty()) {
+                        if (snippet.length() > 0) snippet.append(" - ");
+                        snippet.append(nested);
+                    }
+                }
+            } finally {
+                safeRecycle(child);
+            }
+        }
+        String out = snippet.toString().trim();
+        return out.length() > 54 ? out.substring(0, 54) : out;
+    }
+
+    private static void collectInteractiveNodes(
+            AccessibilityNodeInfo node,
+            StringBuilder sb,
+            int depth,
+            int[] idx,
+            int screenW,
+            int screenH) {
         if (node == null || depth > MAX_DEPTH || sb.length() >= MAX_INTERACTIVE_CHARS) return;
+        if (!node.isVisibleToUser()) return;
 
         boolean clickable = node.isClickable();
         boolean editable = node.isEditable();
@@ -573,18 +959,21 @@ public class VamshiAccessibilityService extends AccessibilityService {
                 label = node.getHintText().toString();
             }
             label = label.replaceAll("\\s+", " ").trim();
+            if (label.isEmpty() && (clickable || checkable)) {
+                label = collectChildLabelSnippet(node, 0);
+            }
             String resId = node.getViewIdResourceName();
             String shortId = "";
             if (resId != null && resId.contains("/")) {
                 shortId = resId.substring(resId.lastIndexOf('/') + 1);
             }
             if (!label.isEmpty() || editable || !shortId.isEmpty()) {
-                if (label.length() > 42) label = label.substring(0, 42);
+                if (label.length() > 52) label = label.substring(0, 52);
                 Rect r = new Rect();
                 node.getBoundsInScreen(r);
-                int cx = (r.left + r.right) / 2;
-                int cy = (r.top + r.bottom) / 2;
-                if (cx > 0 && cy > 0 && !r.isEmpty()) {
+                if (!r.isEmpty() && r.right > 0 && r.bottom > 0 && r.left < screenW && r.top < screenH) {
+                    int cx = Math.max(1, Math.min(screenW - 1, (r.left + r.right) / 2));
+                    int cy = Math.max(1, Math.min(screenH - 1, (r.top + r.bottom) / 2));
                     String tag = editable ? "input" : (checkable ? "switch" : "btn");
                     sb.append("[#").append(idx[0]++).append(" ").append(tag)
                             .append(" \"").append(label.isEmpty() ? shortId : label).append("\"");
@@ -603,7 +992,7 @@ public class VamshiAccessibilityService extends AccessibilityService {
         for (int i = 0; i < count && sb.length() < MAX_INTERACTIVE_CHARS; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child == null) continue;
-            collectInteractiveNodes(child, sb, depth + 1, idx);
+            collectInteractiveNodes(child, sb, depth + 1, idx, screenW, screenH);
             safeRecycle(child);
         }
     }
