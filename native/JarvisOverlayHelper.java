@@ -8,6 +8,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.WindowManager;
@@ -46,38 +47,40 @@ public class JarvisOverlayHelper {
                 LinearLayout root = new LinearLayout(appCtx);
                 root.setOrientation(LinearLayout.HORIZONTAL);
                 root.setGravity(Gravity.CENTER_VERTICAL);
-                int padH = dp(appCtx, 14);
-                int padV = dp(appCtx, 9);
+                int padH = dp(appCtx, 12);
+                int padV = dp(appCtx, 7);
                 root.setPadding(padH, padV, padH, padV);
 
                 GradientDrawable bg = new GradientDrawable();
                 bg.setColor(0xE80A1220);
-                bg.setCornerRadius(dp(appCtx, 24));
+                bg.setCornerRadius(dp(appCtx, 20));
                 bg.setStroke(dp(appCtx, 1), 0xFF00E5FF);
                 root.setBackground(bg);
 
                 TextView label = new TextView(appCtx);
                 label.setText(text);
                 label.setTextColor(0xFFE2E8F0);
-                label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-                label.setMaxWidth(dp(appCtx, 230));
-                label.setMaxLines(2);
+                label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+                label.setMaxWidth(dp(appCtx, 190));
+                label.setMaxLines(1);
+                label.setSingleLine(true);
+                label.setEllipsize(TextUtils.TruncateAt.END);
                 root.addView(label);
 
                 TextView stopBtn = new TextView(appCtx);
                 stopBtn.setText("STOP");
                 stopBtn.setTextColor(Color.WHITE);
-                stopBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-                stopBtn.setPadding(dp(appCtx, 10), dp(appCtx, 5), dp(appCtx, 10), dp(appCtx, 5));
+                stopBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+                stopBtn.setPadding(dp(appCtx, 9), dp(appCtx, 4), dp(appCtx, 9), dp(appCtx, 4));
                 LinearLayout.LayoutParams stopLp = new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT);
-                stopLp.leftMargin = dp(appCtx, 10);
+                stopLp.leftMargin = dp(appCtx, 8);
                 stopBtn.setLayoutParams(stopLp);
 
                 GradientDrawable stopBg = new GradientDrawable();
                 stopBg.setColor(0xFFB91C1C);
-                stopBg.setCornerRadius(dp(appCtx, 14));
+                stopBg.setCornerRadius(dp(appCtx, 12));
                 stopBtn.setBackground(stopBg);
 
                 stopBtn.setOnClickListener(v -> {
@@ -98,8 +101,9 @@ public class JarvisOverlayHelper {
                         WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                                 | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                         PixelFormat.TRANSLUCENT);
-                params.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-                params.y = dp(appCtx, 42);
+                params.gravity = Gravity.BOTTOM | Gravity.END;
+                params.x = dp(appCtx, 12);
+                params.y = dp(appCtx, 22);
 
                 windowManager.addView(root, params);
                 pillView = root;
