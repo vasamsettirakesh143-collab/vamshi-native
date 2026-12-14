@@ -10,10 +10,6 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
-import android.graphics.SurfaceTexture;
-import android.hardware.Camera;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
@@ -25,7 +21,6 @@ import android.provider.Settings;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
-import android.util.Base64;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ImageButton;
@@ -47,7 +42,6 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
-import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -68,7 +62,6 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
     private static final String PING_URL = BASE_URL + "/ping";
     private static final int PERMISSIONS_REQUEST = 100;
     private static final int HTTP_TIMEOUT_MS = 45000;
-    private static final int MAX_VISION_DIMENSION = 1280;
 
     private static final String ADB_AUTOHEAL_CMD =
             "adb shell pm grant com.vamshi.ai android.permission.WRITE_SECURE_SETTINGS";
@@ -94,6 +87,7 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
     private Button btnSystemAccess;
 
     private ActivityResultLauncher<Intent> screenCaptureLauncher;
+    private JarvisVisionHelper visionHelper;
     private SpeechRecognizer speechRecognizer;
     private boolean micActive = false;
     private String lastUserPrompt = "";
@@ -112,6 +106,8 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        visionHelper = new JarvisVisionHelper(this, VISION_URL);
 
         screenCaptureLauncher = registerForActivityResult(
                 new ActivityResultContracts.StartActivityForResult(),
@@ -332,13 +328,16 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
                         while ((line = br.readLine()) != null) sb.append(line);
                     }
                     JSONObject json = new JSONObject(sb.toString());
-                    JSONArray arr = json.optJSONArray("history");
+                    JSONArray arr = json.optJSONArray("messages");
+                    if (arr == null) {
+                        arr = json.optJSONArray("history");
+                    }
                     if (arr != null) {
                         for (int i = 0; i < arr.length(); i++) {
                             JSONObject item = arr.optJSONObject(i);
                             if (item == null) continue;
                             String role = item.optString("role", "");
-                            String msg = item.optString("message", "").trim();
+                            String msg = item.optString("content", item.optString("message", "")).trim();
                             if (!msg.isEmpty()) {
                                 loaded.add(new ChatMessage(msg, "user".equals(role)));
                             }
@@ -512,7 +511,6 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             } catch (Exception ignored) {}
         }
     }
-
     private void requestNeededPermissions() {
         ArrayList<String> needed = new ArrayList<>();
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -578,9 +576,13 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             return false;
         }
         return lower.contains("see me") || lower.contains("look at me")
-                || lower.contains("look at my face") || lower.contains("dress")
-                || lower.contains("wearing") || lower.contains("front of you")
-                || lower.contains("front camera") || lower.contains("back camera");
+                || lower.contains("look at my face") || lower.contains("remember my face")
+                || lower.contains("save my face") || lower.contains("scan my face")
+                || lower.contains("who am i") || lower.contains("recognize me")
+                || lower.contains("dress") || lower.contains("wearing")
+                || lower.contains("front of you") || lower.contains("what am i holding")
+                || lower.contains("front camera") || lower.contains("back camera")
+                || lower.contains("rear camera");
     }
 
     private void askBackend(String message) {
@@ -681,97 +683,18 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
         }
     }
 
-    @SuppressWarnings("deprecation")
     private void captureAndAskVision(String message) {
         setStatus("Looking...", 0xFFFFD54F);
         if (jarvisOrb != null) jarvisOrb.setState(JarvisOrbView.STATE_THINKING);
-        new Thread(() -> {
-            Camera cam = null;
-            SurfaceTexture previewTexture = null;
-            try {
-                cam = Camera.open(Camera.CameraInfo.CAMERA_FACING_FRONT);
-                if (cam == null) {
-                    postBotMessage("Could not open front camera.");
-                    return;
-                }
-                previewTexture = new SurfaceTexture(10);
-                cam.setPreviewTexture(previewTexture);
-                cam.startPreview();
-                Thread.sleep(600);
-                final SurfaceTexture textureToRelease = previewTexture;
-                cam.takePicture(null, null, (data, camera) -> {
-                    try { camera.stopPreview(); } catch (Exception ignored) {}
-                    try { camera.release(); } catch (Exception ignored) {}
-                    try { textureToRelease.release(); } catch (Exception ignored) {}
-                    uploadVisionFrame(message, data);
-                });
-            } catch (Exception camEx) {
-                if (cam != null) {
-                    try { cam.stopPreview(); } catch (Exception ignored) {}
-                    try { cam.release(); } catch (Exception ignored) {}
-                }
-                if (previewTexture != null) {
-                    try { previewTexture.release(); } catch (Exception ignored) {}
-                }
-                postBotMessage("Camera error: " + camEx.getClass().getSimpleName());
-            }
-        }).start();
-    }
-
-    private void uploadVisionFrame(String message, byte[] data) {
-        new Thread(() -> {
-            String reply;
-            try {
-                if (data == null || data.length == 0) {
-                    postBotMessage("Could not capture an image.");
-                    return;
-                }
-                Bitmap rawBitmap = BitmapFactory.decodeByteArray(data, 0, data.length);
-                if (rawBitmap == null) {
-                    postBotMessage("Could not read captured image.");
-                    return;
-                }
-                Bitmap bitmap = scaleBitmapIfNeeded(rawBitmap, MAX_VISION_DIMENSION);
-                ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 80, baos);
-                if (bitmap != rawBitmap) rawBitmap.recycle();
-                bitmap.recycle();
-
-                String encoded = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
-                JSONObject imgObj = new JSONObject();
-                imgObj.put("data", "data:image/jpeg;base64," + encoded);
-                imgObj.put("mimeType", "image/jpeg");
-
-                JSONObject vBody = new JSONObject();
-                vBody.put("message", message);
-                vBody.put("image", imgObj);
-                vBody.put("languagePref", JarvisPrefs.getLanguagePref(this));
-
-                HttpResult result = postJson(VISION_URL, vBody);
-                if (result.statusCode >= 400) {
-                    try {
-                        JSONObject errJson = new JSONObject(result.body);
-                        reply = errJson.optString("reply", "Vision error code " + result.statusCode);
-                    } catch (Exception ignored) {
-                        reply = "Vision error code " + result.statusCode;
-                    }
-                } else {
-                    JSONObject vResp = new JSONObject(result.body);
-                    reply = extractReply(vResp);
-                }
-            } catch (Exception e) {
-                reply = "Vision error: " + e.getClass().getSimpleName();
-            }
-            postBotMessage(reply);
-        }).start();
-    }
-
-    private Bitmap scaleBitmapIfNeeded(Bitmap bitmap, int maxDimension) {
-        int w = bitmap.getWidth();
-        int h = bitmap.getHeight();
-        if (w <= maxDimension && h <= maxDimension) return bitmap;
-        float ratio = Math.min((float) maxDimension / w, (float) maxDimension / h);
-        return Bitmap.createScaledBitmap(bitmap, Math.round(w * ratio), Math.round(h * ratio), true);
+        String lower = message != null ? message.toLowerCase(Locale.US) : "";
+        boolean useFront = !lower.contains("back camera") && !lower.contains("rear camera");
+        boolean saveFace = lower.contains("remember my face")
+                || lower.contains("save my face")
+                || lower.contains("scan my face");
+        if (visionHelper == null) {
+            visionHelper = new JarvisVisionHelper(this, VISION_URL);
+        }
+        visionHelper.captureAndAsk(message, useFront, saveFace, this::postBotMessage);
     }
 
     private HttpResult postJson(String urlString, JSONObject body) throws Exception {
