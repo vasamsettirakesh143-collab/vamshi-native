@@ -6,22 +6,58 @@ import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 public class AppLauncherUtil {
 
-    public static boolean launch(Context context, String packageName) {
-        PackageManager packageManager = context.getPackageManager();
-        Intent launchIntent = packageManager.getLaunchIntentForPackage(packageName);
+    private static final Map<String, String[]> APP_ALIASES = new HashMap<>();
 
-        if (launchIntent == null) {
+    static {
+        APP_ALIASES.put("yt", new String[]{"youtube"});
+        APP_ALIASES.put("you tube", new String[]{"youtube"});
+        APP_ALIASES.put("yt music", new String[]{"yt music", "youtube music"});
+        APP_ALIASES.put("youtube music", new String[]{"yt music", "youtube music"});
+        APP_ALIASES.put("insta", new String[]{"instagram"});
+        APP_ALIASES.put("ig", new String[]{"instagram"});
+        APP_ALIASES.put("wa", new String[]{"whatsapp"});
+        APP_ALIASES.put("whats app", new String[]{"whatsapp"});
+        APP_ALIASES.put("fb", new String[]{"facebook"});
+        APP_ALIASES.put("gpay", new String[]{"gpay", "google pay"});
+        APP_ALIASES.put("g pay", new String[]{"gpay", "google pay"});
+        APP_ALIASES.put("google pay", new String[]{"google pay", "gpay"});
+        APP_ALIASES.put("play store", new String[]{"google play store", "play store"});
+        APP_ALIASES.put("playstore", new String[]{"google play store", "play store"});
+        APP_ALIASES.put("google maps", new String[]{"maps", "google maps"});
+        APP_ALIASES.put("mail", new String[]{"gmail"});
+        APP_ALIASES.put("x", new String[]{"x", "twitter"});
+        APP_ALIASES.put("twitter", new String[]{"x", "twitter"});
+        APP_ALIASES.put("hotstar", new String[]{"jiohotstar", "hotstar", "disney+ hotstar"});
+        APP_ALIASES.put("prime", new String[]{"prime video", "amazon prime video"});
+        APP_ALIASES.put("prime video", new String[]{"prime video", "amazon prime video"});
+        APP_ALIASES.put("phone", new String[]{"phone", "contacts"});
+        APP_ALIASES.put("calc", new String[]{"calculator"});
+        APP_ALIASES.put("sms", new String[]{"messages", "messaging"});
+    }
+
+    public static boolean launch(Context context, String packageName) {
+        if (context == null || packageName == null || packageName.trim().isEmpty()) {
             return false;
         }
-
-        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        context.startActivity(launchIntent);
-        return true;
+        try {
+            PackageManager packageManager = context.getPackageManager();
+            Intent launchIntent = packageManager.getLaunchIntentForPackage(packageName);
+            if (launchIntent == null) {
+                return false;
+            }
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            context.startActivity(launchIntent);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     public static class AppEntry {
@@ -36,6 +72,7 @@ public class AppLauncherUtil {
 
     public static List<AppEntry> getLaunchableApps(Context context) {
         List<AppEntry> result = new ArrayList<>();
+        if (context == null) return result;
         PackageManager packageManager = context.getPackageManager();
 
         Intent mainIntent = new Intent(Intent.ACTION_MAIN, null);
@@ -44,7 +81,8 @@ public class AppLauncherUtil {
         List<ResolveInfo> apps = packageManager.queryIntentActivities(mainIntent, 0);
 
         for (ResolveInfo info : apps) {
-            String label = info.loadLabel(packageManager).toString();
+            CharSequence rawLabel = info.loadLabel(packageManager);
+            String label = rawLabel != null ? rawLabel.toString() : info.activityInfo.packageName;
             String packageName = info.activityInfo.packageName;
             result.add(new AppEntry(label, packageName));
         }
@@ -52,50 +90,65 @@ public class AppLauncherUtil {
         return result;
     }
 
-    /*
-     * UPGRADED MATCHER:
-     *
-     * Previously used length-difference scoring, which
-     * could pick the wrong app for multi-word names like
-     * "free fire max" or suffixed labels like
-     * "PhonePe: Secure Payments".
-     *
-     * Now uses priority-based scoring:
-     *   100 - exact match
-     *    80 - label starts with the spoken name
-     *    60 - label contains the spoken name
-     *    40 - spoken name contains the label
-     * (with closeness tie-breaking inside each tier)
-     */
+    private static String compact(String s) {
+        if (s == null) return "";
+        return s.toLowerCase(Locale.US).replaceAll("[^a-z0-9]", "");
+    }
+
     public static AppEntry findBestMatch(Context context, String spokenName) {
+        if (context == null || spokenName == null) return null;
         String query = spokenName.toLowerCase(Locale.US).trim();
         if (query.isEmpty()) {
             return null;
         }
 
+        List<String> candidates = new ArrayList<>();
+        candidates.add(query);
+        String[] aliases = APP_ALIASES.get(query);
+        if (aliases != null) {
+            for (String alias : aliases) {
+                if (!candidates.contains(alias)) {
+                    candidates.add(alias);
+                }
+            }
+        }
+
+        String selfPkg = context.getPackageName();
+        boolean askingForVamshi = query.contains("vamshi");
         List<AppEntry> apps = getLaunchableApps(context);
         AppEntry bestMatch = null;
         int bestScore = Integer.MIN_VALUE;
 
         for (AppEntry app : apps) {
-            String label = app.label.toLowerCase(Locale.US).trim();
-
-            int score;
-            if (label.equals(query)) {
-                score = 100;                                    // exact match
-            } else if (label.startsWith(query)) {
-                score = 80 - (label.length() - query.length()); // starts with
-            } else if (label.contains(query)) {
-                score = 60 - (label.length() - query.length()); // contains
-            } else if (query.contains(label) && label.length() > 2) {
-                score = 40;                                     // spoken contains label
-            } else {
+            if (!askingForVamshi && selfPkg != null && selfPkg.equals(app.packageName)) {
                 continue;
             }
+            String label = app.label.toLowerCase(Locale.US).trim();
+            String labelCompact = compact(label);
+            String pkgCompact = compact(app.packageName);
 
-            if (score > bestScore) {
-                bestScore = score;
-                bestMatch = app;
+            for (int ci = 0; ci < candidates.size(); ci++) {
+                String cand = candidates.get(ci);
+                String candCompact = compact(cand);
+                int penalty = ci == 0 ? 0 : 2;
+                int score = Integer.MIN_VALUE;
+
+                if (label.equals(cand) || (!candCompact.isEmpty() && labelCompact.equals(candCompact))) {
+                    score = 100 - penalty;
+                } else if (label.startsWith(cand) || (!candCompact.isEmpty() && labelCompact.startsWith(candCompact))) {
+                    score = 80 - Math.max(0, label.length() - cand.length()) - penalty;
+                } else if (label.contains(cand) || (!candCompact.isEmpty() && labelCompact.contains(candCompact))) {
+                    score = 60 - Math.max(0, label.length() - cand.length()) - penalty;
+                } else if (cand.contains(label) && label.length() > 2) {
+                    score = 40 - penalty;
+                } else if (candCompact.length() >= 3 && pkgCompact.contains(candCompact)) {
+                    score = 35 - penalty;
+                }
+
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestMatch = app;
+                }
             }
         }
 
