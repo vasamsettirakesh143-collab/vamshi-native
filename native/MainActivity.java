@@ -62,7 +62,6 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
     private static final String PING_URL = BASE_URL + "/ping";
     private static final int PERMISSIONS_REQUEST = 100;
     private static final int HTTP_TIMEOUT_MS = 45000;
-
     private static final String ADB_AUTOHEAL_CMD =
             "adb shell pm grant com.vamshi.ai android.permission.WRITE_SECURE_SETTINGS";
 
@@ -85,9 +84,9 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
     private Button btnBriefing;
     private Button btnNotifications;
     private Button btnSystemAccess;
-
     private ActivityResultLauncher<Intent> screenCaptureLauncher;
     private JarvisVisionHelper visionHelper;
+
     private SpeechRecognizer speechRecognizer;
     private boolean micActive = false;
     private String lastUserPrompt = "";
@@ -106,9 +105,7 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-
         visionHelper = new JarvisVisionHelper(this, VISION_URL);
-
         screenCaptureLauncher = registerForActivityResult(
                 new ActivityResultContracts.StartActivityForResult(),
                 result -> {
@@ -142,7 +139,6 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             messageInput = findViewById(R.id.messageInput);
             sendButton = findViewById(R.id.sendButton);
             micButton = findViewById(R.id.micButton);
-
             btnAccessibility = findViewById(R.id.btnAccessibility);
             btnScreenShare = findViewById(R.id.btnScreenShare);
             btnVoiceMode = findViewById(R.id.btnVoiceMode);
@@ -190,16 +186,13 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             if (btnAccessibility != null) {
                 btnAccessibility.setOnClickListener(v -> handleAccessibilityClick());
             }
-
             if (btnNotifications != null) {
                 btnNotifications.setOnClickListener(v -> showNotificationsDialog());
             }
-
             if (btnScreenShare != null) {
                 refreshScreenShareButton();
                 btnScreenShare.setOnClickListener(v -> toggleScreenShare());
             }
-
             if (btnSystemAccess != null) {
                 btnSystemAccess.setOnClickListener(v -> showSystemAccessDialog());
             }
@@ -269,7 +262,6 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
         int accent = devil ? 0xFFFF1744 : 0xFF00E5FF;
         int rootBg = devil ? 0xFF0B0507 : 0xFF05080F;
         int barBg = devil ? 0xFF16090D : 0xFF0B1220;
-
         if (rootContainer != null) rootContainer.setBackgroundColor(rootBg);
         if (hudHeader != null) hudHeader.setBackgroundColor(barBg);
         if (inputBar != null) inputBar.setBackgroundColor(barBg);
@@ -348,7 +340,6 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             } finally {
                 if (conn != null) conn.disconnect();
             }
-
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 if (!loaded.isEmpty() && chatMessages.isEmpty()) {
@@ -365,6 +356,7 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
     private void startBackgroundService() {
         try {
             Intent serviceIntent = new Intent(this, VamshiForegroundService.class);
+            serviceIntent.putExtra("from_activity", true);
             ContextCompat.startForegroundService(this, serviceIntent);
         } catch (Exception ignored) {}
     }
@@ -415,7 +407,6 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
                 + "2. Open App Info -> 3-dots (top right) -> \"Allow restricted settings\" (Android 13/14/15).\n"
                 + "3. Set Battery to \"Unrestricted\" + Lock Vamshi in Recents.\n"
                 + "4. Auto-Heal (" + (autoHealReady ? "ACTIVE!" : "Needs 1-time ADB command") + "): lets Vamshi turn itself back ON automatically.";
-
         AlertDialog.Builder b = new AlertDialog.Builder(this)
                 .setTitle("Vamshi Accessibility Shield")
                 .setMessage(msg)
@@ -507,10 +498,11 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             try {
                 startActivity(new Intent(
                         Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                        Uri.parse("package:" + getPackageName())));
+                    Uri.parse("package:" + getPackageName())));
             } catch (Exception ignored) {}
         }
     }
+
     private void requestNeededPermissions() {
         ArrayList<String> needed = new ArrayList<>();
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -572,7 +564,8 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
 
     private boolean isVisionQuery(String text) {
         String lower = text.toLowerCase(Locale.US);
-        if (lower.contains("screen") || lower.contains("screenshot") || lower.contains("display")) {
+        if (lower.contains("screen") || lower.contains("screenshot")
+                || lower.contains("display") || lower.contains("camera app")) {
             return false;
         }
         return lower.contains("see me") || lower.contains("look at me")
@@ -581,8 +574,11 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
                 || lower.contains("who am i") || lower.contains("recognize me")
                 || lower.contains("dress") || lower.contains("wearing")
                 || lower.contains("front of you") || lower.contains("what am i holding")
-                || lower.contains("front camera") || lower.contains("back camera")
-                || lower.contains("rear camera");
+                || lower.contains("front camera") || lower.contains("front cam")
+                || lower.contains("back camera") || lower.contains("back cam")
+                || lower.contains("rear camera") || lower.contains("rear cam")
+                || lower.contains("with camera") || lower.contains("through camera")
+                || lower.contains("via camera");
     }
 
     private void askBackend(String message) {
@@ -687,7 +683,8 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
         setStatus("Looking...", 0xFFFFD54F);
         if (jarvisOrb != null) jarvisOrb.setState(JarvisOrbView.STATE_THINKING);
         String lower = message != null ? message.toLowerCase(Locale.US) : "";
-        boolean useFront = !lower.contains("back camera") && !lower.contains("rear camera");
+        boolean useFront = !lower.contains("back camera") && !lower.contains("back cam")
+                && !lower.contains("rear camera") && !lower.contains("rear cam");
         boolean saveFace = lower.contains("remember my face")
                 || lower.contains("save my face")
                 || lower.contains("scan my face");
@@ -834,6 +831,7 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
         micActive = true;
         JarvisSoundHelper.playWakeChime();
         sendServiceControl("pause_mic");
+
         try {
             if (speechRecognizer != null) {
                 speechRecognizer.destroy();
@@ -841,11 +839,13 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             }
             speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
             speechRecognizer.setRecognitionListener(this);
+
             String sttLang = JarvisPrefs.getSttLanguage(this);
             Intent recognizerIntent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             recognizerIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
             recognizerIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, sttLang);
             recognizerIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, sttLang);
+
             setStatus("Listening (" + sttLang + ")...", 0xFF22C55E);
             if (jarvisOrb != null) jarvisOrb.setState(JarvisOrbView.STATE_LISTENING);
             speechRecognizer.startListening(recognizerIntent);
@@ -909,7 +909,6 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
         boolean sysOk = DeviceControlHelper.canWriteSystemSettings(this);
         boolean dndOk = DeviceControlHelper.hasDndPolicyAccess(this);
         boolean autoHealOk = VamshiAccessibilityService.canAutoHeal(this);
-
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
         boolean battOk = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
 
@@ -922,7 +921,6 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
                 (sysOk ? "✓ " : "○ ") + "Modify System Settings (brightness/rotate)",
                 (dndOk ? "✓ " : "○ ") + "Do Not Disturb Access (silent ringer mode)"
         };
-
         new AlertDialog.Builder(this)
                 .setTitle("JARVIS System Shield")
                 .setItems(items, (dialog, which) -> {
