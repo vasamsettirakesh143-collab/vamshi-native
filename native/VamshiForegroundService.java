@@ -298,6 +298,11 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             stopAutonomousAgent(true);
         }
 
+        boolean hasCamera = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+        boolean fromActivity = intent != null
+                && (intent.getBooleanExtra("from_activity", false)
+                || intent.getBooleanExtra("from_chat_ui", false));
         boolean hasIncomingProj = intent != null && intent.hasExtra("media_proj_data");
         boolean keepProjType = hasIncomingProj || JarvisScreenProjectionHelper.isActive();
 
@@ -309,32 +314,39 @@ public class VamshiForegroundService extends Service implements RecognitionListe
 
         Notification notification = buildNotification(initialStatus);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            int primaryType;
+            int baseType;
             if (keepProjType) {
-                primaryType = hasMic
+                baseType = hasMic
                         ? (ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                                 | ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
                         : ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
             } else {
-                primaryType = hasMic
+                baseType = hasMic
                         ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                         : ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
             }
+            int primaryType = (hasCamera && fromActivity)
+                    ? (baseType | ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+                    : baseType;
             try {
                 startForeground(NOTIFICATION_ID, notification, primaryType);
             } catch (Exception e) {
                 try {
-                    int fallbackType = keepProjType
-                            ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                            : ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
-                    startForeground(NOTIFICATION_ID, notification, fallbackType);
-                } catch (Exception e2) {
+                    startForeground(NOTIFICATION_ID, notification, baseType);
+                } catch (Exception e1) {
                     try {
-                        startForeground(NOTIFICATION_ID, notification,
-                                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-                    } catch (Exception ignored) {
-                        stopSelf();
-                        return START_NOT_STICKY;
+                        int fallbackType = keepProjType
+                                ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                                : ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
+                        startForeground(NOTIFICATION_ID, notification, fallbackType);
+                    } catch (Exception e2) {
+                        try {
+                            startForeground(NOTIFICATION_ID, notification,
+                                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                        } catch (Exception ignored) {
+                            stopSelf();
+                            return START_NOT_STICKY;
+                        }
                     }
                 }
             }
@@ -484,6 +496,27 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                     NotificationManager.IMPORTANCE_LOW);
             channel.setDescription("Keeps Vamshi listening in the background");
             notificationManager.createNotificationChannel(channel);
+        }
+    }
+
+    private void ensureCameraForegroundType() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return;
+        boolean hasCamera = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+        if (!hasCamera) return;
+        boolean hasMic = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+        boolean keepProjType = JarvisScreenProjectionHelper.isActive();
+        int types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                | (hasMic ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE : 0)
+                | (keepProjType ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION : 0);
+        try {
+            String status = (lastNotificationText != null && !lastNotificationText.isEmpty())
+                    ? lastNotificationText
+                    : "Looking through camera...";
+            startForeground(NOTIFICATION_ID, buildNotification(status), types);
+        } catch (Exception e) {
+            android.util.Log.w("VamshiForeground", "Could not promote camera FGS type: " + e.getMessage());
         }
     }
 
@@ -1125,7 +1158,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                 startActivity(intent);
                 speakWhatsAppConfirmation(contact.name);
                 return;
-            } catch (Exception ignored) {}
+                } catch (Exception ignored) {}
 
             try {
                 Intent intent = new Intent(Intent.ACTION_VIEW);
@@ -1279,6 +1312,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             return;
         }
 
+        ensureCameraForegroundType();
         handler.removeCallbacks(conversationTimeoutRunnable);
         clearListeningCallbacks();
         destroyRecognizerSafely();
@@ -1516,9 +1550,11 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                             String stepOutcome = executeAgentStepAction(initAct);
                             lastStepFailed = isStepFailureOutcome(stepOutcome);
                             history.put("Initial " + initAct.toString() + " => " + stepOutcome);
-                            if ("open_app".equals(initType)
-                                    || "open_url".equals(initType)
-                                    || "youtube_search".equals(initType)) {
+                            if ("youtube_search".equals(initType)) {
+                                waitForAppLaunchSettle(runId, fgBefore, 3500L);
+                                Thread.sleep(1600);
+                            } else if ("open_app".equals(initType)
+                                    || "open_url".equals(initType)) {
                                 waitForAppLaunchSettle(runId, fgBefore, 3200L);
                             } else {
                                 Thread.sleep(900);
@@ -1534,9 +1570,7 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                     int[] dims = VamshiAccessibilityService.getScreenDimensions();
                     String screenshotB64 = null;
 
-                    if (uiTree.length() < 180
-                            || lastStepFailed
-                            || (step == 1 && JarvisScreenProjectionHelper.isActive())) {
+                    if (uiTree.length() < 160 || lastStepFailed) {
                         screenshotB64 = captureAgentScreenshotBase64();
                     }
 
@@ -1615,8 +1649,13 @@ public class VamshiForegroundService extends Service implements RecognitionListe
                     lastStepFailed = isStepFailureOutcome(outcome);
                     history.put("Step " + step + ": " + action.toString() + " => " + outcome);
 
-                    if ("open_app".equals(actType) || "youtube_search".equals(actType) || "open_url".equals(actType)) {
+                    if ("youtube_search".equals(actType)) {
+                        waitForAppLaunchSettle(runId, fgBefore, 3500L);
+                        Thread.sleep(1600);
+                    } else if ("open_app".equals(actType) || "open_url".equals(actType)) {
                         waitForAppLaunchSettle(runId, fgBefore, 3200L);
+                    } else if ("youtube_play_first".equals(actType)) {
+                        Thread.sleep(1800);
                     } else if ("wait".equals(actType)) {
                         long waitMs = Math.min(3500, Math.max(500, action.optLong("ms", 1400)));
                         Thread.sleep(waitMs);
@@ -1699,7 +1738,11 @@ public class VamshiForegroundService extends Service implements RecognitionListe
             case "youtube_search": {
                 String q = action.optString("query", "").trim();
                 boolean ok = VamshiAccessibilityService.searchYouTube(q);
-                return ok ? ("Searched YouTube for " + q) : "YouTube search failed";
+            return ok ? ("Searched YouTube for " + q) : "YouTube search failed";
+            }
+            case "youtube_play_first": {
+                boolean ok = VamshiAccessibilityService.playFirstYouTubeVideo();
+                return ok ? "Clicked first YouTube video result" : "Could not find playable YouTube video on screen";
             }
             case "change_setting": {
                 String sName = action.optString("setting", "").trim();
