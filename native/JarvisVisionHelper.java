@@ -7,7 +7,6 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.ImageFormat;
 import android.graphics.Matrix;
-import android.graphics.SurfaceTexture;
 import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraDevice;
@@ -22,7 +21,6 @@ import android.os.Looper;
 import android.util.Base64;
 import android.util.Log;
 import android.util.Size;
-import android.view.Surface;
 
 import androidx.annotation.NonNull;
 import androidx.core.content.ContextCompat;
@@ -55,7 +53,8 @@ public class JarvisVisionHelper {
     private static final int MAX_IMAGE_DIM = 768;
     private static final int JPEG_QUALITY = 80;
     private static final long EXPOSURE_WARMUP_MS = 650;
-    private static final long CAPTURE_TIMEOUT_MS = 12000;
+    private static final long FALLBACK_SNAP_DELAY_MS = 2400;
+    private static final long CAPTURE_TIMEOUT_MS = 14000;
     private static final int HTTP_TIMEOUT_MS = 45000;
 
     private final Context appContext;
@@ -111,6 +110,7 @@ public class JarvisVisionHelper {
 
         int sensorOrientation = 0;
         Size captureSize = new Size(1280, 720);
+        Size previewSize = new Size(640, 480);
         try {
             CameraCharacteristics chars = manager.getCameraCharacteristics(cameraId);
             Integer ori = chars.get(CameraCharacteristics.SENSOR_ORIENTATION);
@@ -118,9 +118,13 @@ public class JarvisVisionHelper {
 
             StreamConfigurationMap map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
             if (map != null) {
-                Size[] sizes = map.getOutputSizes(ImageFormat.JPEG);
-                if (sizes != null && sizes.length > 0) {
-                    captureSize = chooseBestSize(sizes);
+                Size[] jpegSizes = map.getOutputSizes(ImageFormat.JPEG);
+                if (jpegSizes != null && jpegSizes.length > 0) {
+                    captureSize = chooseBestSize(jpegSizes, 640, 1600);
+                }
+                Size[] yuvSizes = map.getOutputSizes(ImageFormat.YUV_420_888);
+                if (yuvSizes != null && yuvSizes.length > 0) {
+                    previewSize = chooseBestSize(yuvSizes, 320, 960);
                 }
             }
         } catch (Exception e) {
@@ -135,21 +139,18 @@ public class JarvisVisionHelper {
         final AtomicBoolean finished = new AtomicBoolean(false);
         final CameraDevice[] camRef = new CameraDevice[1];
         final CameraCaptureSession[] sessionRef = new CameraCaptureSession[1];
-        final ImageReader[] readerRef = new ImageReader[1];
-        final SurfaceTexture[] texRef = new SurfaceTexture[1];
-        final Surface[] previewSurfRef = new Surface[1];
+        final ImageReader[] jpegReaderRef = new ImageReader[1];
+        final ImageReader[] previewReaderRef = new ImageReader[1];
 
         final Runnable cleanupCamera = () -> {
             try { if (sessionRef[0] != null) sessionRef[0].close(); } catch (Exception ignored) {}
             try { if (camRef[0] != null) camRef[0].close(); } catch (Exception ignored) {}
-            try { if (readerRef[0] != null) readerRef[0].close(); } catch (Exception ignored) {}
-            try { if (previewSurfRef[0] != null) previewSurfRef[0].release(); } catch (Exception ignored) {}
-            try { if (texRef[0] != null) texRef[0].release(); } catch (Exception ignored) {}
+            try { if (jpegReaderRef[0] != null) jpegReaderRef[0].close(); } catch (Exception ignored) {}
+            try { if (previewReaderRef[0] != null) previewReaderRef[0].close(); } catch (Exception ignored) {}
             sessionRef[0] = null;
             camRef[0] = null;
-            readerRef[0] = null;
-            previewSurfRef[0] = null;
-            texRef[0] = null;
+            jpegReaderRef[0] = null;
+            previewReaderRef[0] = null;
             try { bgThread.quitSafely(); } catch (Exception ignored) {}
         };
 
@@ -163,11 +164,20 @@ public class JarvisVisionHelper {
         bgHandler.postDelayed(timeoutTask, CAPTURE_TIMEOUT_MS);
 
         try {
-            ImageReader reader = ImageReader.newInstance(
-                    captureSize.getWidth(), captureSize.getHeight(), ImageFormat.JPEG, 2);
-            readerRef[0] = reader;
+            ImageReader previewReader = ImageReader.newInstance(
+                    previewSize.getWidth(), previewSize.getHeight(), ImageFormat.YUV_420_888, 2);
+            previewReaderRef[0] = previewReader;
+            previewReader.setOnImageAvailableListener(r -> {
+                try (Image ignored = r.acquireLatestImage()) {
+                    // Drain warmup preview frames cleanly without requiring an EGL SurfaceTexture.
+                } catch (Exception ignored) {}
+            }, bgHandler);
 
-            reader.setOnImageAvailableListener(imgReader -> {
+            ImageReader jpegReader = ImageReader.newInstance(
+                    captureSize.getWidth(), captureSize.getHeight(), ImageFormat.JPEG, 2);
+            jpegReaderRef[0] = jpegReader;
+
+            jpegReader.setOnImageAvailableListener(imgReader -> {
                 if (!finished.compareAndSet(false, true)) return;
                 bgHandler.removeCallbacks(timeoutTask);
 
@@ -211,12 +221,6 @@ public class JarvisVisionHelper {
                 uploadThread.start();
             }, bgHandler);
 
-            SurfaceTexture dummyTexture = new SurfaceTexture(10);
-            dummyTexture.setDefaultBufferSize(640, 480);
-            texRef[0] = dummyTexture;
-            Surface previewSurface = new Surface(dummyTexture);
-            previewSurfRef[0] = previewSurface;
-
             manager.openCamera(cameraId, new CameraDevice.StateCallback() {
                 @Override
                 @SuppressWarnings("deprecation")
@@ -228,7 +232,7 @@ public class JarvisVisionHelper {
                     camRef[0] = camera;
                     try {
                         camera.createCaptureSession(
-                                Arrays.asList(previewSurface, reader.getSurface()),
+                                Arrays.asList(previewReader.getSurface(), jpegReader.getSurface()),
                                 new CameraCaptureSession.StateCallback() {
                                     @Override
                                     public void onConfigured(@NonNull CameraCaptureSession session) {
@@ -237,7 +241,7 @@ public class JarvisVisionHelper {
                                         try {
                                             CaptureRequest.Builder previewReq =
                                                     camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
-                                            previewReq.addTarget(previewSurface);
+                                            previewReq.addTarget(previewReader.getSurface());
                                             previewReq.set(CaptureRequest.CONTROL_AF_MODE,
                                                     CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
                                             previewReq.set(CaptureRequest.CONTROL_AE_MODE,
@@ -249,13 +253,30 @@ public class JarvisVisionHelper {
                                                 try {
                                                     CaptureRequest.Builder snapReq =
                                                             camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
-                                                    snapReq.addTarget(reader.getSurface());
+                                                    snapReq.addTarget(jpegReader.getSurface());
                                                     snapReq.set(CaptureRequest.CONTROL_AF_MODE,
                                                             CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
                                                     snapReq.set(CaptureRequest.CONTROL_AE_MODE,
                                                             CaptureRequest.CONTROL_AE_MODE_ON);
-                                                    session.stopRepeating();
+                                                    snapReq.set(CaptureRequest.JPEG_QUALITY, (byte) 85);
                                                     session.capture(snapReq.build(), null, bgHandler);
+                                                } catch (Exception e) {
+                                                    Log.w(TAG, "Still snap error, trying fallback: " + e.getMessage());
+                                                }
+                                            }, EXPOSURE_WARMUP_MS);
+
+                                            bgHandler.postDelayed(() -> {
+                                                if (finished.get() || camRef[0] == null || sessionRef[0] == null) return;
+                                                try {
+                                                    CaptureRequest.Builder fallbackReq =
+                                                            camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+                                                    fallbackReq.addTarget(jpegReader.getSurface());
+                                                    fallbackReq.set(CaptureRequest.CONTROL_AF_MODE,
+                                                            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+                                                    fallbackReq.set(CaptureRequest.CONTROL_AE_MODE,
+                                                            CaptureRequest.CONTROL_AE_MODE_ON);
+                                                    session.stopRepeating();
+                                                    session.capture(fallbackReq.build(), null, bgHandler);
                                                 } catch (Exception e) {
                                                     if (finished.compareAndSet(false, true)) {
                                                         bgHandler.removeCallbacks(timeoutTask);
@@ -264,7 +285,7 @@ public class JarvisVisionHelper {
                                                         postResult(callback, "Could not snap the photo right now.");
                                                     }
                                                 }
-                                            }, EXPOSURE_WARMUP_MS);
+                                            }, FALLBACK_SNAP_DELAY_MS);
                                         } catch (Exception e) {
                                             if (finished.compareAndSet(false, true)) {
                                                 bgHandler.removeCallbacks(timeoutTask);
@@ -339,6 +360,20 @@ public class JarvisVisionHelper {
                 : CameraCharacteristics.LENS_FACING_BACK;
         try {
             String[] ids = manager.getCameraIdList();
+            String firstMatch = null;
+            for (String id : ids) {
+                CameraCharacteristics c = manager.getCameraCharacteristics(id);
+                Integer facing = c.get(CameraCharacteristics.LENS_FACING);
+                if (facing == null || facing != desired) continue;
+                StreamConfigurationMap map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                boolean hasJpeg = map != null && map.getOutputSizes(ImageFormat.JPEG) != null;
+                boolean hasYuv = map != null && map.getOutputSizes(ImageFormat.YUV_420_888) != null;
+                if (hasJpeg && hasYuv) {
+                    if (!front && "0".equals(id)) return id;
+                    if (firstMatch == null) firstMatch = id;
+                }
+            }
+            if (firstMatch != null) return firstMatch;
             for (String id : ids) {
                 CameraCharacteristics c = manager.getCameraCharacteristics(id);
                 Integer facing = c.get(CameraCharacteristics.LENS_FACING);
@@ -352,13 +387,13 @@ public class JarvisVisionHelper {
         }
     }
 
-    private Size chooseBestSize(Size[] sizes) {
+    private Size chooseBestSize(Size[] sizes, int minTarget, int maxTarget) {
         Size best = sizes[0];
         for (Size s : sizes) {
             int maxDim = Math.max(s.getWidth(), s.getHeight());
             int bestMax = Math.max(best.getWidth(), best.getHeight());
-            if (maxDim >= 640 && maxDim <= 1600) {
-                if (bestMax < 640 || bestMax > 1600 || maxDim < bestMax) {
+            if (maxDim >= minTarget && maxDim <= maxTarget) {
+                if (bestMax < minTarget || bestMax > maxTarget || maxDim < bestMax) {
                     best = s;
                 }
             }
@@ -469,6 +504,7 @@ public class JarvisVisionHelper {
             }
 
             if (code >= 400) {
+                Log.e(TAG, "Vision HTTP " + code + ": " + sb);
                 return "My vision backend returned an error. Try again in a moment.";
             }
 
