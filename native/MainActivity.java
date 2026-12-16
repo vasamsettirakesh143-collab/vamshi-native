@@ -61,7 +61,7 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
     private static final String HISTORY_URL = BASE_URL + "/history?limit=50";
     private static final String PING_URL = BASE_URL + "/ping";
     private static final int PERMISSIONS_REQUEST = 100;
-    private static final int HTTP_TIMEOUT_MS = 45000;
+    private static final int HTTP_TIMEOUT_MS = 60000;
     private static final String ADB_AUTOHEAL_CMD =
             "adb shell pm grant com.vamshi.ai android.permission.WRITE_SECURE_SETTINGS";
 
@@ -239,17 +239,25 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
             refreshAccessibilityButton();
             pingBackendWarmup();
             loadChatHistory();
-            requestNeededPermissions();
-            requestIgnoreBatteryOptimization();
+
+            boolean isBgVisionHop = getIntent() != null && getIntent().getBooleanExtra("bg_vision_hop", false);
+            if (!isBgVisionHop) {
+                requestNeededPermissions();
+                requestIgnoreBatteryOptimization();
+            }
             startBackgroundService();
 
             if (!VamshiAccessibilityService.isRunning()) {
                 VamshiAccessibilityService.tryAutoHealAccessibility(this);
             }
-            new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                refreshAccessibilityButton();
-                checkAccessibilityPrompt();
-            }, 650);
+            if (!isBgVisionHop) {
+                new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                    refreshAccessibilityButton();
+                    checkAccessibilityPrompt();
+                }, 650);
+            } else {
+                handleBackgroundVisionIntent(getIntent());
+            }
         } catch (Exception e) {
             Toast.makeText(this, "Init error: " + e.getMessage(), Toast.LENGTH_LONG).show();
         }
@@ -362,11 +370,15 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
     }
 
     private void sendServiceControl(String control) {
+        Intent intent = new Intent(this, VamshiForegroundService.class);
+        intent.putExtra("control", control);
         try {
-            Intent intent = new Intent(this, VamshiForegroundService.class);
-            intent.putExtra("control", control);
-            ContextCompat.startForegroundService(this, intent);
-        } catch (Exception ignored) {}
+            startService(intent);
+        } catch (Exception e) {
+            try {
+                ContextCompat.startForegroundService(this, intent);
+            } catch (Exception ignored) {}
+        }
     }
 
     private void triggerBriefing() {
@@ -987,14 +999,82 @@ public class MainActivity extends AppCompatActivity implements RecognitionListen
     }
 
     @Override
+    protected void onNewIntent(@NonNull Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleBackgroundVisionIntent(intent);
+    }
+
+    private void handleBackgroundVisionIntent(Intent intent) {
+        if (intent == null || !intent.getBooleanExtra("bg_vision_hop", false)) return;
+        intent.removeExtra("bg_vision_hop");
+        boolean hasCamera = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                == PackageManager.PERMISSION_GRANTED;
+        if (!hasCamera) {
+            if (!isFinishing() && !isDestroyed()) {
+                moveTaskToBack(true);
+            }
+            return;
+        }
+        String prompt = intent.getStringExtra("bg_vision_prompt");
+        if (prompt == null || prompt.trim().isEmpty()) prompt = "Describe what you see.";
+        boolean useFront = intent.getBooleanExtra("bg_vision_front", false);
+        boolean saveFace = intent.getBooleanExtra("bg_vision_save_face", false);
+        setStatus("Looking...", 0xFFFFD54F);
+        if (jarvisOrb != null) jarvisOrb.setState(JarvisOrbView.STATE_THINKING);
+        if (visionHelper == null) {
+            visionHelper = new JarvisVisionHelper(this, VISION_URL);
+        }
+        final boolean[] movedBack = new boolean[]{false};
+        visionHelper.captureAndAsk(prompt, useFront, saveFace, reply -> {
+            String safeReply = (reply != null && !reply.trim().isEmpty())
+                    ? reply.trim()
+                    : "I tried looking, but could not get a clear view.";
+            postBotMessage(safeReply);
+            Intent speakIntent = new Intent(this, VamshiForegroundService.class);
+            speakIntent.putExtra("control", "speak_vision_reply");
+            speakIntent.putExtra("reply_text", safeReply);
+            try {
+                startService(speakIntent);
+            } catch (Exception e) {
+                try {
+                    ContextCompat.startForegroundService(this, speakIntent);
+                } catch (Exception ignored) {}
+            }
+            if (!movedBack[0] && !isFinishing() && !isDestroyed()) {
+                movedBack[0] = true;
+                moveTaskToBack(true);
+            }
+        });
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            if (!movedBack[0] && !isFinishing() && !isDestroyed()) {
+                movedBack[0] = true;
+                moveTaskToBack(true);
+            }
+        }, 2800);
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         if (!VamshiAccessibilityService.isRunning()) {
             VamshiAccessibilityService.tryAutoHealAccessibility(this);
         }
+        if (!micActive && ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED) {
+            startBackgroundService();
+        }
         refreshAccessibilityButton();
         refreshScreenShareButton();
         refreshVoiceButtonUi();
+    }
+
+    @Override
+    protected void onStop() {
+        if (micActive) {
+            stopMic(true);
+        }
+        super.onStop();
     }
 
     @Override
