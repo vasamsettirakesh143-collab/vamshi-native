@@ -82,7 +82,6 @@ public class JarvisOverlayHelper {
                 stopBg.setColor(0xFFB91C1C);
                 stopBg.setCornerRadius(dp(appCtx, 12));
                 stopBtn.setBackground(stopBg);
-
                 stopBtn.setOnClickListener(v -> {
                     Runnable cb = stopCallback;
                     hide();
@@ -101,9 +100,9 @@ public class JarvisOverlayHelper {
                         WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                                 | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                         PixelFormat.TRANSLUCENT);
-                params.gravity = Gravity.BOTTOM | Gravity.END;
-                params.x = dp(appCtx, 12);
-                params.y = dp(appCtx, 22);
+                params.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+                params.x = 0;
+                params.y = dp(appCtx, 36);
 
                 windowManager.addView(root, params);
                 pillView = root;
