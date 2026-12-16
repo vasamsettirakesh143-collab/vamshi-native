@@ -38,7 +38,7 @@ public class VamshiAccessibilityService extends AccessibilityService {
     private static final String SELF_PACKAGE = "com.vamshi.ai";
     private static final String YOUTUBE_PACKAGE = "com.google.android.youtube";
     private static final long SEARCH_TIMEOUT_MS = 12000;
-    private static final int MAX_DEPTH = 20;
+    private static final int MAX_DEPTH = 28;
     private static final int MAX_INTERACTIVE_CHARS = 4200;
 
     private static volatile String pendingYouTubeSearch = null;
@@ -537,7 +537,7 @@ public class VamshiAccessibilityService extends AccessibilityService {
         AccessibilityNodeInfo current = node;
         int hops = 0;
         while (current != null && hops < 5) {
-            if (current.isClickable()) {
+            if (current.isClickable() && current.isEnabled()) {
                 boolean ok = current.performAction(AccessibilityNodeInfo.ACTION_CLICK);
                 if (current != node) safeRecycle(current);
                 if (ok) return true;
@@ -551,7 +551,9 @@ public class VamshiAccessibilityService extends AccessibilityService {
         if (current != null && current != node) safeRecycle(current);
         Rect bounds = new Rect();
         node.getBoundsInScreen(bounds);
-        if (!bounds.isEmpty() && bounds.centerX() > 0 && bounds.centerY() > 0) {
+        int[] dims = getScreenDimensions();
+        Rect visible = new Rect(0, 0, Math.max(1, dims[0]), Math.max(1, dims[1]));
+        if (bounds.intersect(visible) && !bounds.isEmpty()) {
             return tapXY(bounds.centerX(), bounds.centerY());
         }
         return false;
@@ -566,6 +568,9 @@ public class VamshiAccessibilityService extends AccessibilityService {
 
         try {
             String target = text.trim();
+            if ("send".equalsIgnoreCase(target) && clickWhatsAppSend()) {
+                return true;
+            }
             ScoredNode best = new ScoredNode();
             instance.findBestMatchNode(root, target.toLowerCase(Locale.US), best, 0);
             if (best.node != null) {
@@ -594,6 +599,67 @@ public class VamshiAccessibilityService extends AccessibilityService {
         } finally {
             safeRecycle(root);
         }
+    }
+
+    public static boolean clickWhatsAppSend() {
+        if (instance == null) return false;
+        AccessibilityNodeInfo root = instance.getActiveAppRoot(true);
+        if (root == null) return false;
+        try {
+            CharSequence pkgSeq = root.getPackageName();
+            String pkg = pkgSeq != null ? pkgSeq.toString() : "";
+            if (!"com.whatsapp".equals(pkg) && !"com.whatsapp.w4b".equals(pkg)) {
+                return false;
+            }
+            AccessibilityNodeInfo sendById = instance.findWhatsAppSendNode(root, true, 0);
+            if (sendById != null) {
+                try {
+                    if (instance.clickNodeOrGesture(sendById)) return true;
+                } finally {
+                    safeRecycle(sendById);
+                }
+            }
+            AccessibilityNodeInfo sendByDesc = instance.findWhatsAppSendNode(root, false, 0);
+            if (sendByDesc != null) {
+                try {
+                    if (instance.clickNodeOrGesture(sendByDesc)) return true;
+                } finally {
+                    safeRecycle(sendByDesc);
+                }
+            }
+            return false;
+        } finally {
+            safeRecycle(root);
+        }
+    }
+
+    private AccessibilityNodeInfo findWhatsAppSendNode(AccessibilityNodeInfo node, boolean byIdOnly, int depth) {
+        if (node == null || depth > MAX_DEPTH || !node.isVisibleToUser()) return null;
+        if (!node.isEditable() && node.isEnabled() && (node.isClickable() || hasClickableAncestor(node))) {
+            String viewId = node.getViewIdResourceName() != null
+                    ? node.getViewIdResourceName().toLowerCase(Locale.US) : "";
+            String shortId = viewId.contains("/") ? viewId.substring(viewId.lastIndexOf('/') + 1) : viewId;
+            if (byIdOnly) {
+                if ("send".equals(shortId)) {
+                    return AccessibilityNodeInfo.obtain(node);
+                }
+            } else if (!"voice_note_btn".equals(shortId)) {
+                String desc = node.getContentDescription() != null
+                        ? node.getContentDescription().toString().trim().toLowerCase(Locale.US) : "";
+                if ("send".equals(desc)) {
+                    return AccessibilityNodeInfo.obtain(node);
+                }
+            }
+        }
+        int count = node.getChildCount();
+        for (int i = 0; i < count; i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child == null) continue;
+            AccessibilityNodeInfo found = findWhatsAppSendNode(child, byIdOnly, depth + 1);
+            safeRecycle(child);
+            if (found != null) return found;
+        }
+        return null;
     }
 
     public static boolean typeText(String text) {
@@ -702,7 +768,13 @@ public class VamshiAccessibilityService extends AccessibilityService {
             if (!setOk) return false;
 
             if (submit) {
-                try { Thread.sleep(240); } catch (InterruptedException ignored) {}
+                try { Thread.sleep(260); } catch (InterruptedException ignored) {}
+                CharSequence rootPkgSeq = root.getPackageName();
+                String rootPkg = rootPkgSeq != null ? rootPkgSeq.toString() : "";
+                if (("com.whatsapp".equals(rootPkg) || "com.whatsapp.w4b".equals(rootPkg))
+                        && clickWhatsAppSend()) {
+                    return true;
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     boolean enterOk = focusedNode.performAction(
                             AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId());
@@ -764,6 +836,7 @@ public class VamshiAccessibilityService extends AccessibilityService {
             }
             final CountDownLatch latch = new CountDownLatch(1);
             final AtomicBoolean completed = new AtomicBoolean(false);
+            final AtomicBoolean cancelled = new AtomicBoolean(false);
             boolean dispatched = instance.dispatchGesture(gesture, new GestureResultCallback() {
                 @Override
                 public void onCompleted(GestureDescription gestureDescription) {
@@ -773,7 +846,7 @@ public class VamshiAccessibilityService extends AccessibilityService {
 
                 @Override
                 public void onCancelled(GestureDescription gestureDescription) {
-                    completed.set(false);
+                    cancelled.set(true);
                     latch.countDown();
                 }
             }, instance.handler);
@@ -781,7 +854,7 @@ public class VamshiAccessibilityService extends AccessibilityService {
             try {
                 latch.await(600, TimeUnit.MILLISECONDS);
             } catch (InterruptedException ignored) {}
-            return completed.get() || dispatched;
+            return completed.get() || !cancelled.get();
         } catch (Exception e) {
             return false;
         }
@@ -1071,16 +1144,16 @@ public class VamshiAccessibilityService extends AccessibilityService {
         if (node == null || depth > MAX_DEPTH) return;
         if (!node.isVisibleToUser()) return;
 
-        if (node.isClickable() && !node.isEditable()) {
+        if (node.isClickable() && node.isEnabled() && !node.isEditable()) {
             Rect r = new Rect();
             node.getBoundsInScreen(r);
             int w = r.right - r.left;
             int h = r.bottom - r.top;
             if (!r.isEmpty()
-                    && r.top >= Math.round(screenH * 0.16f)
-                    && r.bottom <= Math.round(screenH * 0.90f)
-                    && w >= Math.round(screenW * 0.55f)
-                    && h >= Math.round(screenH * 0.08f)) {
+                    && r.top >= Math.round(screenH * 0.12f)
+                    && r.bottom <= Math.round(screenH * 0.92f)
+                    && w >= Math.round(screenW * 0.45f)
+                    && h >= Math.round(screenH * 0.065f)) {
                 String label = "";
                 if (node.getContentDescription() != null) {
                     label = node.getContentDescription().toString();
@@ -1090,19 +1163,21 @@ public class VamshiAccessibilityService extends AccessibilityService {
                 if (label.trim().isEmpty()) {
                     label = collectChildLabelSnippet(node, 0);
                 }
-                String lower = label.toLowerCase(Locale.US);
+                String lower = label.trim().toLowerCase(Locale.US);
                 boolean skip = lower.startsWith("sponsored")
                         || lower.contains("ad ·")
                         || lower.contains("visit advertiser")
-                        || lower.contains("play video")
-                        || lower.contains("shorts")
-                        || lower.contains("filters")
-                        || lower.contains("action menu")
-                        || lower.contains("voice search")
-                        || lower.contains("search youtube")
-                        || lower.contains("subscribe")
-                        || lower.contains("like")
-                        || lower.contains("share");
+                        || lower.equals("play video")
+                        || lower.equals("shorts")
+                        || lower.startsWith("shorts ")
+                        || lower.contains(" - shorts")
+                        || lower.equals("filters")
+                        || lower.startsWith("action menu")
+                        || lower.equals("voice search")
+                        || lower.equals("search youtube")
+                        || lower.equals("subscribe")
+                        || lower.equals("like")
+                        || lower.equals("share");
                 if (!skip && !lower.trim().isEmpty()) {
                     int score = 1000 - Math.round((r.top / (float) Math.max(1, screenH)) * 400f);
                     if (lower.matches(".*\\b\\d+:\\d+\\b.*")
