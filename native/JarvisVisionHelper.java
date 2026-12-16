@@ -55,7 +55,7 @@ public class JarvisVisionHelper {
     private static final long EXPOSURE_WARMUP_MS = 650;
     private static final long FALLBACK_SNAP_DELAY_MS = 2400;
     private static final long CAPTURE_TIMEOUT_MS = 14000;
-    private static final int HTTP_TIMEOUT_MS = 45000;
+    private static final int HTTP_TIMEOUT_MS = 60000;
 
     private final Context appContext;
     private final String visionUrl;
@@ -88,7 +88,6 @@ public class JarvisVisionHelper {
             postResult(callback, "Please open the app and grant camera permission first, Rakesh.");
             return;
         }
-
         if (!busy.compareAndSet(false, true)) {
             postResult(callback, "Give me one second, I am still looking.");
             return;
@@ -115,7 +114,6 @@ public class JarvisVisionHelper {
             CameraCharacteristics chars = manager.getCameraCharacteristics(cameraId);
             Integer ori = chars.get(CameraCharacteristics.SENSOR_ORIENTATION);
             if (ori != null) sensorOrientation = ori;
-
             StreamConfigurationMap map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
             if (map != null) {
                 Size[] jpegSizes = map.getOutputSizes(ImageFormat.JPEG);
@@ -408,7 +406,6 @@ public class JarvisVisionHelper {
         int w = decoded.getWidth();
         int h = decoded.getHeight();
         float scale = Math.min(1.0f, (float) MAX_IMAGE_DIM / Math.max(w, h));
-
         Matrix matrix = new Matrix();
         if (scale < 1.0f) {
             matrix.postScale(scale, scale);
@@ -424,7 +421,6 @@ public class JarvisVisionHelper {
         if (transformed != decoded) {
             decoded.recycle();
         }
-
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         transformed.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, baos);
         transformed.recycle();
@@ -505,6 +501,10 @@ public class JarvisVisionHelper {
 
             if (code >= 400) {
                 Log.e(TAG, "Vision HTTP " + code + ": " + sb);
+                try {
+                    String errReply = new JSONObject(sb.toString()).optString("reply", "").trim();
+                    if (!errReply.isEmpty()) return errReply;
+                } catch (Exception ignored) {}
                 return "My vision backend returned an error. Try again in a moment.";
             }
 
